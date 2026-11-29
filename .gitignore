@@ -1,0 +1,30 @@
+# Gradle / Android
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+captures/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+*.iws
+.vscode/
+
+# Loglar / geçici çıktılar
+*.log
+*.hprof
+logcat*.txt
+*.sqlite
+*.db
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Tooling
+.freebuff/
+skills-lock.json
