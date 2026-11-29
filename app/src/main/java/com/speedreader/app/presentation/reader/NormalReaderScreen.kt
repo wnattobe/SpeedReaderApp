@@ -6,10 +6,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -28,18 +31,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavController
 import com.speedreader.app.presentation.navigation.Screen
 import com.speedreader.app.presentation.utils.BionicLevel
 import com.speedreader.app.presentation.utils.BionicTextBuilder
-import com.speedreader.app.domain.rsvp.ReadingTimeEstimator
+import com.speedreader.app.domain.rsvp.ReadingTimeEstimator
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.lazy.items
 
@@ -124,91 +135,95 @@ fun NormalReaderScreen(
     val isPdf = document?.isPdf == true
     val totalSourcePages = document?.totalSourcePages ?: 0
     val totalPages = if (pages.isNotEmpty()) pages.size else 1
-    val pagerState = rememberPagerState(pageCount = { totalPages })
+    val pagerState = rememberPagerState(pageCount = { pages.size.coerceAtLeast(1) })
     val rsvpWpm by viewModel.settingsRepository.rsvpWpmFlow.collectAsState(initial = 300)
-    val smartPauseLevel by viewModel.settingsRepository.rsvpSmartPauseLevelFlow.collectAsState(initial = "Normal")
-    val longWordDelay by viewModel.settingsRepository.rsvpLongWordDelayFlow.collectAsState(initial = true)
-    val paragraphDelay by viewModel.settingsRepository.rsvpParagraphDelayFlow.collectAsState(initial = "Normal")
+    val readingTimeCosts by viewModel.readingTimeCosts.collectAsState()
     val currentReaderPage = pages.getOrNull(pagerState.currentPage)
-    val readerWordIndex = currentReaderPage?.let { page ->
-        if (isPdf) document?.sections?.firstOrNull { it.sourcePage == page.sourcePdfPage }?.words?.firstOrNull()?.globalIndex
-        else page.startGlobalIndex
-    }
-    val readingEstimate = remember(document, readerWordIndex, rsvpWpm, smartPauseLevel, longWordDelay, paragraphDelay, pagerState.currentPage) {
-        val doc = document
-        val index = readerWordIndex
-        if (doc != null && index != null) ReadingTimeEstimator().estimate(
-            doc, index, rsvpWpm, smartPauseLevel, longWordDelay, paragraphDelay
-        ) else null
+    val readerWordIndex = currentReaderPage?.startGlobalIndex
+    val readingEstimate = remember(readingTimeCosts, document, readerWordIndex, rsvpWpm) {
+        readerWordIndex?.let { index -> readingTimeCosts?.takeIf { it.document === document }?.estimate(index, rsvpWpm) }
     }
 
-    // Restore saved position after pagination
-    var hasRestoredPosition by remember { mutableStateOf(false) }
-
-    // Save progress when page changes
-    LaunchedEffect(pagerState.currentPage, pages) {
-        if (pages.isNotEmpty() && pagerState.currentPage < pages.size) {
-            val page = pages[pagerState.currentPage]
-            viewModel.saveProgress(
-                globalIndex = page.startGlobalIndex,
-                pdfPage = page.sourcePdfPage,
-                totalPdfPages = totalSourcePages
-            )
-        }
+    // Restore saved position after pagination
+    var hasRestoredPosition by remember { mutableStateOf(false) }
+    var positionPageIndex by remember { mutableIntStateOf(0) }
+
+    // Restore before the pager can write a position. Reflow keeps the current page's first word.
+    LaunchedEffect(document, fontSizeSp, isLoading) {
+        if (isLoading) return@LaunchedEffect
+        val doc = document ?: return@LaunchedEffect
+        val currentPage = pages.getOrNull(pagerState.settledPage)
+        val resumeIndex = currentPage?.startGlobalIndex ?: savedGlobalIndex
+        val resumePdfPage = currentPage?.sourcePdfPage ?: savedPdfPage
+        isPaginating = true
+        try {
+            val newPages = PaginationEngine.paginate(doc, fontSizeSp)
+            pages = newPages
+            if (newPages.isNotEmpty()) {
+                pagerState.scrollToPage(newPages.pageIndexForPosition(resumeIndex, resumePdfPage))
+            }
+            positionPageIndex = pagerState.settledPage
+            hasRestoredPosition = true
+        } finally {
+            isPaginating = false
+        }
     }
 
-    // Dynamic Pagination Effect (only for EPUB reflow; PDF uses 1:1 mapping)
-    LaunchedEffect(document, fontSizeSp) {
-        val doc = document ?: return@LaunchedEffect
-        isPaginating = true
-
-        val currentGlobalIndex = pages.getOrNull(pagerState.currentPage)?.startGlobalIndex ?: 0
-
-        val newPages = PaginationEngine.paginate(
-            document = doc,
-            fontSizeSp = fontSizeSp
-        )
-
-        pages = newPages
-        isPaginating = false
-
-        // Restore position
-        if (!hasRestoredPosition) {
-            if (doc.isPdf && savedPdfPage > 0) {
-                // PDF: go to saved PDF page
-                val targetIndex = newPages.indexOfFirst { it.sourcePdfPage == savedPdfPage }
-                if (targetIndex >= 0) {
-                    pagerState.scrollToPage(targetIndex)
-                }
-            } else if (savedGlobalIndex > 0) {
-                // EPUB: go to saved global index
-                val targetIndex = newPages.indexOfFirst { 
-                    savedGlobalIndex >= it.startGlobalIndex && 
-                    savedGlobalIndex < it.startGlobalIndex + it.paragraphs.sumOf { p -> p.split(Regex("\\s+")).size }
-                }.coerceAtLeast(0)
-                
-                // Fallback if exactly matching bounds is tricky
-                val safeIndex = if (targetIndex >= 0) targetIndex else {
-                    newPages.indexOfLast { it.startGlobalIndex <= savedGlobalIndex }.coerceAtLeast(0)
-                }
-                pagerState.scrollToPage(safeIndex)
-            }
-            hasRestoredPosition = true
-        } else {
-            // Font size changed: try to stay at same content position
-            val newPageIndex = newPages.indexOfLast { it.startGlobalIndex <= currentGlobalIndex }.coerceAtLeast(0)
-            pagerState.scrollToPage(newPageIndex)
-        }
-    }
-
-    // Auto-save progress when pagerState.currentPage changes
-    LaunchedEffect(pagerState.currentPage, pages) {
-        if (pages.isNotEmpty() && pagerState.currentPage in pages.indices) {
-            val page = pages[pagerState.currentPage]
-            viewModel.saveProgress(page.startGlobalIndex, page.sourcePdfPage, totalSourcePages)
-        }
-    }
-
+    val settledPage = pages.getOrNull(pagerState.settledPage)
+    LaunchedEffect(settledPage, hasRestoredPosition, isPaginating, isLoading) {
+        // Restoring a word position must not overwrite it with the start of its page.
+        val pageIndex = pagerState.settledPage
+        if (hasRestoredPosition && !isPaginating && !isLoading && settledPage != null && pageIndex != positionPageIndex) {
+            positionPageIndex = pageIndex
+            viewModel.saveProgress(settledPage.startGlobalIndex, settledPage.sourcePdfPage, totalSourcePages)
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val tracker = viewModel.sessionTracker
+    val sessionOwner = viewModel.sessionOwner
+    var visiblePage by remember { mutableStateOf<VisibleNormalPage?>(null) }
+    val pageSliderInteraction = remember { MutableInteractionSource() }
+    val isScrubbing by pageSliderInteraction.collectIsDraggedAsState()
+    val latestWpm by rememberUpdatedState(rsvpWpm)
+    DisposableEffect(sessionOwner) {
+        onDispose { tracker.finishSession(owner = sessionOwner) }
+    }
+    LaunchedEffect(pagerState, lifecycleOwner, sessionOwner) {
+        var lastCreditedPage: ReaderPage? = null
+        fun readablePage(): VisibleNormalPage? = visiblePage?.takeIf {
+            hasRestoredPosition && !isLoading && !isPaginating && !isScrubbing && !pagerState.isScrollInProgress &&
+                !showSettings && !showToc && !showReadingModeMenu && !showThemeMenu &&
+                it.scroll.maxValue != Int.MAX_VALUE && pages.getOrNull(pagerState.settledPage) == it.page
+        }
+
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            snapshotFlow { readablePage() }.collectLatest { visible ->
+                val doc = document ?: return@collectLatest
+                val page = visible?.page ?: return@collectLatest
+                val words = page.wordCount().coerceAtMost(doc.totalWords - page.startGlobalIndex)
+                if (words <= 0) return@collectLatest
+                if (lastCreditedPage != page) tracker.updateProgress(page.startGlobalIndex, sessionOwner)
+                tracker.startOrUpdateSession(
+                    viewModel.bookUriString, doc.title, if (doc.isPdf) "PDF" else "EPUB", "Normal",
+                    page.startGlobalIndex, owner = sessionOwner
+                )
+                try {
+                    if (lastCreditedPage != page) {
+                        awaitNormalPageExposure(words, latestWpm, snapshotFlow { !visible.scroll.canScrollForward })
+                        if (readablePage() === visible) {
+                            tracker.recordExposure(words, page.startGlobalIndex + words, sessionOwner)
+                            lastCreditedPage = page
+                        }
+                    }
+                    awaitCancellation()
+                } finally {
+                    tracker.pause(sessionOwner)
+                }
+            }
+        }
+    }
+
     // Modal Bottom Sheet for TOC
     if (showToc) {
         ModalBottomSheet(
@@ -467,7 +482,7 @@ fun NormalReaderScreen(
                 else -> 16.dp
             }
 
-            if (isLoading || isPaginating) {
+            if (isLoading || (isPaginating && pages.isEmpty())) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.onBackground)
                     Spacer(modifier = Modifier.height(16.dp))
@@ -483,14 +498,19 @@ fun NormalReaderScreen(
                     modifier = Modifier.padding(16.dp)
                 )
             } else if (pages.isNotEmpty()) {
-                HorizontalPager(
-                    state = pagerState,
-                    modifier = Modifier.fillMaxSize()
-                ) { pageIndex ->
-                    val readerPage = pages[pageIndex]
+                HorizontalPager(
+                    state = pagerState,
+                    userScrollEnabled = !isPaginating,
+                    modifier = Modifier.fillMaxSize()
+                ) { pageIndex ->
+                    val readerPage = pages.getOrNull(pageIndex) ?: return@HorizontalPager
 
                     // For EPUB and PDF, render the paragraphs as modifiable text
-                    val paragraphs = readerPage.paragraphs
+                    val paragraphs = readerPage.paragraphs
+                    val scroll = rememberScrollState()
+                    if (pageIndex == pagerState.settledPage) {
+                        SideEffect { visiblePage = VisibleNormalPage(readerPage, scroll) }
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -501,7 +521,7 @@ fun NormalReaderScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
+                                    .verticalScroll(scroll)
                             ) {
                                 paragraphs.forEachIndexed { index, paragraph ->
                                     val annotatedString = remember(paragraph, bionicLevel) {
@@ -583,7 +603,7 @@ fun NormalReaderScreen(
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 105.dp)
         ) {
-            val estimate = readingEstimate!!
+            val estimate = readingEstimate ?: return@AnimatedVisibility
             Text(
                 text = if (estimate.remainingWords == 0) "Kitap tamamlandı" else
                     "Kalan ${estimate.remainingWords} kelime • ${ReadingTimeEstimator.formatDuration(estimate.remainingMinutes)} • Bitiş ~${estimate.completionTime}",
@@ -622,8 +642,9 @@ fun NormalReaderScreen(
                         ((pagerState.currentPage.toFloat() / (totalPages - 1)) * 100).toInt()
                     else 100
 
-                    Slider(
-                        value = pagerState.currentPage.toFloat(),
+                    Slider(
+                        value = pagerState.currentPage.toFloat(),
+                        interactionSource = pageSliderInteraction,
                         onValueChange = { newValue ->
                             coroutineScope.launch { pagerState.scrollToPage(newValue.toInt()) }
                         },
@@ -716,6 +737,14 @@ fun NormalReaderScreen(
                 }
             }
         }
-    }
-}
-}
+    }
+    }
+}
+
+private data class VisibleNormalPage(val page: ReaderPage, val scroll: ScrollState)
+
+/** Passive reading is estimated from dwell at the configured pace and reaching the page bottom. */
+internal suspend fun awaitNormalPageExposure(wordCount: Int, wpm: Int, reachedEnd: Flow<Boolean>) {
+    delay(wordCount * 60_000L / wpm.coerceAtLeast(1))
+    reachedEnd.first { it }
+}

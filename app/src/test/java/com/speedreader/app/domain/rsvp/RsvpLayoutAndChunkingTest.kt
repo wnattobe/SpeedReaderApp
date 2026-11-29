@@ -263,6 +263,31 @@ class RsvpLayoutAndChunkingTest {
     }
 
     @Test
+    fun emojiOnlyOrpUsesTheStartOfAnEntireGrapheme() {
+        for (emoji in listOf("🚀", "👍🏽", "🇹🇷", "👩‍💻")) {
+            assertEquals(0, orpCalculator.calculateORPIndex(emoji))
+            val glyph = RsvpChunkManager.determineAnchor(listOf(emoji), "Tek Kelime", orpCalculator).focalGlyph
+            assertEquals(RsvpFocalGlyph(0, emoji.length, emoji), glyph)
+        }
+    }
+
+    @Test
+    fun orpCountsSupplementaryLettersAndKeepsDecomposedTurkishLettersIntact() {
+        val supplementaryLetter = "𐐀"
+        assertEquals(1, orpCalculator.calculateORPIndex("a${supplementaryLetter}b"))
+        val decomposedLetter = "S\u0327"
+        val glyph = RsvpChunkManager.determineAnchor(listOf("a${decomposedLetter}b"), "Tek Kelime", orpCalculator).focalGlyph
+        assertEquals(RsvpFocalGlyph(1, 3, decomposedLetter), glyph)
+    }
+
+    @Test
+    fun multiWordOpticalAnchorNeverLandsInsideAJoinedEmoji() {
+        val emoji = "👩‍💻"
+        val anchor = RsvpChunkManager.determineAnchor(listOf(emoji, "!"), "İkili", orpCalculator)
+        assertEquals(RsvpFocalGlyph(0, emoji.length, emoji), anchor.focalGlyph)
+    }
+
+    @Test
     fun emptyAndBlankTokenDetermineAnchorSafety() {
         val emptyAnchor = RsvpChunkManager.determineAnchor(listOf(""), "Tek Kelime", orpCalculator)
         assertEquals(RsvpAnchor.GroupCenter, emptyAnchor)
@@ -763,20 +788,20 @@ class RsvpLayoutAndChunkingTest {
         val doc = createDoc("birinci", "ikinci", "üçüncü")
         engine.applySettings(300, "Kapalı", false, "Kapalı", "İkili")
         engine.setDocument(doc)
-        engine.setTypographyPlan(RsvpPageTypographyPlan(
+        engine.setTypographyPlans(engine.display.value.revision, listOf(RsvpPageTypographyPlan(
             pageRange = RsvpPageRange(0, 3),
             fontSizeSp = 40f,
             chunks = listOf(
                 RsvpChunk(0, listOf("birinci"), 1),
                 RsvpChunk(1, listOf("ikinci", "üçüncü"), 3)
             )
-        ))
-        assertEquals(listOf("birinci"), engine.currentChunk.value?.words)
+        )))
+        assertEquals(listOf("birinci"), engine.display.value.chunk?.words)
         engine.seekTo(1)
-        assertEquals(listOf("ikinci", "üçüncü"), engine.currentChunk.value?.words)
+        assertEquals(listOf("ikinci", "üçüncü"), engine.display.value.chunk?.words)
         engine.seekTo(2)
-        assertEquals(listOf("üçüncü"), engine.currentChunk.value?.words)
-        assertEquals(3, engine.currentChunk.value?.endExclusiveIndex)
+        assertEquals(listOf("üçüncü"), engine.display.value.chunk?.words)
+        assertEquals(3, engine.display.value.chunk?.endExclusiveIndex)
         engine.clearDocument()
     }
 

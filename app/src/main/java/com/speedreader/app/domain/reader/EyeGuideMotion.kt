@@ -1,5 +1,7 @@
 package com.speedreader.app.domain.reader
 
+import kotlin.math.roundToInt
+
 enum class EyeGuideMotion(val displayName: String) {
     SMOOTH("Akıcı"),
     JUMP("Zıplamalı"),
@@ -43,14 +45,23 @@ fun eyeGuideRowPosition(
     )
 }
 
+internal fun eyeGuideCompletedWords(progress: Float, wordCount: Int): Int {
+    if (wordCount <= 0) return 0
+    val boundedProgress = progress.coerceIn(0f, 1f)
+    val nearestWord = (boundedProgress * wordCount).roundToInt()
+    // Compare against the normalized boundary: converting it back to words can round below it.
+    val boundary = nearestWord.toFloat() / wordCount
+    return if (boundedProgress < boundary) nearestWord - 1 else nearestWord
+}
+
 fun eyeGuideWordProgress(progress: Float, wordCount: Int): Float =
-    if (wordCount <= 0) 0f else (progress.coerceIn(0f, 1f) * wordCount).toInt().toFloat() / wordCount
+    if (wordCount <= 0) 0f else eyeGuideCompletedWords(progress, wordCount).toFloat() / wordCount
 
 /** Maps page-level word progress to the visual line that owns that word. */
 fun eyeGuideActiveLine(lineWordCounts: List<Int>, progress: Float): Int? {
     val totalWords = lineWordCounts.sumOf { it.coerceAtLeast(0) }
     if (totalWords <= 0) return null
-    val targetWord = (progress.coerceIn(0f, 1f) * totalWords).toInt().coerceAtMost(totalWords - 1)
+    val targetWord = eyeGuideCompletedWords(progress, totalWords).coerceAtMost(totalWords - 1)
     var wordsBeforeLine = 0
     lineWordCounts.forEachIndexed { line, count ->
         val safeCount = count.coerceAtLeast(0)

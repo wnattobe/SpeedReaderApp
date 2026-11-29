@@ -5,6 +5,7 @@ import com.speedreader.app.domain.reader.ReadingGuide
 import com.speedreader.app.domain.reader.ReadingGuideLine
 import com.speedreader.app.domain.reader.ReadingGuidePlan
 import com.speedreader.app.domain.reader.ReadingGuideWord
+import com.speedreader.app.domain.text.isWhitespaceAt
 
 /**
  * Builds a [ReadingGuidePlan] from the real laid-out text.
@@ -19,11 +20,26 @@ object ReadingGuidePlanBuilder {
     fun build(layout: TextLayoutResult, text: String): ReadingGuidePlan {
         if (text.isEmpty() || layout.lineCount <= 0) return ReadingGuidePlan(emptyList())
         val lines = ArrayList<ReadingGuideLine>(layout.lineCount)
+        val tokens = tokenRanges(text)
+        val tokenTexts = tokens.map { text.substring(it) }
+        val weights = tokenTexts.mapIndexed { index, token -> ReadingGuide.wordWeight(token, tokenTexts.getOrNull(index + 1)) }
+        var tokenIndex = 0
 
         for (lineIndex in 0 until layout.lineCount) {
             val start = layout.getLineStart(lineIndex).coerceIn(0, text.length)
             val end = layout.getLineEnd(lineIndex, visibleEnd = false).coerceIn(start, text.length)
-            val words = if (end > start) wordsOnLine(layout, text, start, end) else emptyList()
+            val words = mutableListOf<ReadingGuideWord>()
+            while (tokenIndex < tokens.size && tokens[tokenIndex].first < end) {
+                val token = tokens[tokenIndex]
+                val fragmentStart = maxOf(token.first, start)
+                val tokenEnd = token.last + 1
+                val fragmentEnd = minOf(tokenEnd, end)
+                if (fragmentEnd > fragmentStart) {
+                    words.add(fragment(layout, tokenIndex, token, fragmentStart, fragmentEnd, weights[tokenIndex]))
+                }
+                if (tokenEnd > end) break // The next visual line will continue this same token.
+                tokenIndex++
+            }
             lines.add(
                 ReadingGuideLine(
                     topPx = layout.getLineTop(lineIndex),
@@ -37,44 +53,34 @@ object ReadingGuidePlanBuilder {
         return ReadingGuidePlan(lines)
     }
 
-    private fun wordsOnLine(
+    private fun fragment(
         layout: TextLayoutResult,
-        text: String,
-        lineStart: Int,
-        lineEnd: Int
-    ): List<ReadingGuideWord> {
-        val words = ArrayList<ReadingGuideWord>(8)
-        var index = lineStart
-        while (index < lineEnd) {
-            if (text[index].isWhitespace() || text[index] == '\u00A0') {
-                index++
-                continue
-            }
-            val wordStart = index
-            while (index < lineEnd && !text[index].isWhitespace() && text[index] != '\u00A0') index++
-            val wordEnd = index // exclusive
-            val word = text.substring(wordStart, wordEnd)
-            val nextWord = nextWordAfter(text, wordEnd, lineEnd)
-            val left = runCatching { layout.getBoundingBox(wordStart).left }.getOrNull()
-            val right = runCatching { layout.getBoundingBox((wordEnd - 1).coerceAtLeast(wordStart)).right }.getOrNull()
-            if (left == null || right == null || right <= left) continue
-            words.add(
-                ReadingGuideWord(
-                    leftPx = left,
-                    rightPx = right,
-                    weight = ReadingGuide.wordWeight(word, nextWord)
-                )
-            )
+        tokenIndex: Int,
+        token: IntRange,
+        start: Int,
+        end: Int,
+        weight: Float
+    ): ReadingGuideWord {
+        var left = Float.POSITIVE_INFINITY
+        var right = Float.NEGATIVE_INFINITY
+        for (offset in start until end) {
+            val box = layout.getBoundingBox(offset)
+            left = minOf(left, box.left)
+            right = maxOf(right, box.right)
         }
-        return words
+        val length = (token.last - token.first + 1).toFloat()
+        val startFraction = (start - token.first) / length
+        val endFraction = (end - token.first) / length
+        return ReadingGuideWord(left, right, weight * (endFraction - startFraction), tokenIndex, startFraction, endFraction)
     }
 
-    private fun nextWordAfter(text: String, from: Int, lineEnd: Int): String? {
-        var index = from
-        while (index < lineEnd && (text[index].isWhitespace() || text[index] == '\u00A0')) index++
-        if (index >= lineEnd) return null
-        var end = index
-        while (end < lineEnd && !text[end].isWhitespace() && text[end] != '\u00A0') end++
-        return if (end > index) text.substring(index, end) else null
+    private fun tokenRanges(text: String): List<IntRange> = buildList {
+        var index = 0
+        while (index < text.length) {
+            while (index < text.length && text.isWhitespaceAt(index)) index++
+            val start = index
+            while (index < text.length && !text.isWhitespaceAt(index)) index += Character.charCount(text.codePointAt(index))
+            if (index > start) add(start until index)
+        }
     }
 }

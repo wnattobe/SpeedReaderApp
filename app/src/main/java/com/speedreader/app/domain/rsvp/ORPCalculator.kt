@@ -1,11 +1,13 @@
 package com.speedreader.app.domain.rsvp
 
+import com.speedreader.app.domain.text.graphemeRanges
 import javax.inject.Inject
 
 class ORPCalculator @Inject constructor() {
     fun calculateORPIndex(word: String): Int {
-        val cleanIndices = word.indices.filter { word[it].isLetterOrDigit() }
-        if (cleanIndices.isEmpty()) return word.length / 2
+        val graphemes = word.graphemeRanges()
+        val cleanIndices = graphemes.map { it.first }.filter { Character.isLetterOrDigit(word.codePointAt(it)) }
+        if (cleanIndices.isEmpty()) return graphemes.getOrNull(graphemes.size / 2)?.first ?: 0
 
         val length = cleanIndices.size
         
@@ -22,7 +24,6 @@ class ORPCalculator @Inject constructor() {
             else -> 4 // Cap ORP shift for very long words so it doesn't get too far from center
         }
 
-        // Map back to original word considering punctuation (e.g., quotes at start)
-        return cleanIndices[orpIndexInClean.coerceIn(cleanIndices.indices)]
+        return cleanIndices[orpIndexInClean]
     }
 }

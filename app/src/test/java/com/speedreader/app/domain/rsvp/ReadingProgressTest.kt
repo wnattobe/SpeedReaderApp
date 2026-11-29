@@ -7,9 +7,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 
 class ReadingProgressTest {
     @Test
@@ -27,12 +28,12 @@ class ReadingProgressTest {
         engine.applySettings(300, "Kapalı", false, "Normal", "Tek Kelime")
 
         engine.seekTo(1)
-        assertEquals("paragraph.", engine.currentWord.value?.text)
+        assertEquals("paragraph.", engine.display.value.chunk?.text)
         assertTrue(engine.isParagraphEndAfter(0, 2))
         assertFalse(engine.isParagraphEndAfter(2, 3))
 
         engine.seekTo(2)
-        assertEquals("Second", engine.currentWord.value?.text)
+        assertEquals("Second", engine.display.value.chunk?.text)
     }
 
     @Test
@@ -51,10 +52,11 @@ class ReadingProgressTest {
 
         assertFalse(engine.isPlaying.value)
         assertEquals(0, engine.currentWordIndex.value)
-        assertEquals("fresh", engine.currentWord.value?.text)
+        assertEquals("fresh", engine.display.value.chunk?.text)
     }
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun groupedDisplayAdvancesByChunkSizePerTimingStep() = runBlocking {
+    fun groupedDisplayAdvancesByChunkSizePerTimingStep() = runTest {
         val words = listOf("a", "ve", "uzun", "kelime")
             .mapIndexed { index, text -> ParsedWord(text, index) }
         val document = ParsedDocument(
@@ -62,20 +64,17 @@ class ReadingProgressTest {
             sections = listOf(ParsedSection(0, words = words)),
             totalWords = words.size
         )
-        val engine = SpeedReadingEngine(SmartPauseCalculator())
+        val engine = SpeedReadingEngine(SmartPauseCalculator(), RsvpClock { testScheduler.currentTime }, backgroundScope)
         engine.setDocument(document)
         engine.applySettings(528, "Kapalı", false, "Kapalı", "Üçlü")
         engine.play()
 
-        try {
-            assertEquals("a ve uzun", engine.currentWord.value?.text)
-            withTimeout(1500) {
-                engine.currentWordIndex.first { it == 3 }
-            }
-            assertEquals("kelime", engine.currentWord.value?.text)
-        } finally {
-            engine.pause()
-        }
+        runCurrent()
+        assertEquals("a ve uzun", engine.display.value.chunk?.text)
+        advanceTimeBy(3 * 113L)
+        runCurrent()
+        assertEquals(3, engine.display.value.index)
+        assertEquals("kelime", engine.display.value.chunk?.text)
     }
 
     @Test

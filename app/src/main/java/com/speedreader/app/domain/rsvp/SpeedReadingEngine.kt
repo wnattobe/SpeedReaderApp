@@ -1,9 +1,11 @@
 package com.speedreader.app.domain.rsvp
 
 import com.speedreader.app.domain.model.ParsedDocument
-import com.speedreader.app.domain.model.ParsedWord
+import java.util.logging.Level
+import java.util.logging.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -38,34 +40,25 @@ class SpeedReadingEngine @Inject constructor(
         this.groupTiming = RsvpGroupTiming(clock)
     }
 
-    // Document and generation are published together so the playback loop can never combine a
-    // chunk computed from one document with the identity of another.
-    private data class DocumentState(val document: ParsedDocument?, val generation: Int)
+    // Playback and UI commands commit transitions under the same monitor, outside suspensions.
+    private var revision = RsvpPlanRevision(null, 0)
+    private val document: ParsedDocument? get() = revision.document
 
-    @Volatile private var documentState = DocumentState(null, 0)
-
-    private val document: ParsedDocument? get() = documentState.document
+    private val _display = MutableStateFlow(RsvpDisplay(revision, 0, null, RsvpDisplayState.Fallback))
+    val display: StateFlow<RsvpDisplay> = _display.asStateFlow()
 
     private val _currentWordIndex = MutableStateFlow(0)
 
     val currentWordIndex: StateFlow<Int> = _currentWordIndex.asStateFlow()
 
     private val _isPlaying = MutableStateFlow(false)
-
+    /** User playback intent; exposure timing also requires a prepared, rendered display. */
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
 
-    private val _currentWord = MutableStateFlow<ParsedWord?>(null)
-
-    val currentWord: StateFlow<ParsedWord?> = _currentWord.asStateFlow()
-
-    private val _currentChunk = MutableStateFlow<RsvpChunk?>(null)
-
-    val currentChunk: StateFlow<RsvpChunk?> = _currentChunk.asStateFlow()
-
-    /** True while playback is holding at a page whose typography plan is not ready yet. */
-    private val _waitingForPlan = MutableStateFlow(false)
-
-    val waitingForPlan: StateFlow<Boolean> = _waitingForPlan.asStateFlow()
+    internal var exposureListener: RsvpExposureListener? = null
+    private var exposing = false
+    private var rendererAttached = false
+    private var renderedDisplay: RsvpDisplay? = null
 
     /** Set when a page plan could not be produced in time and playback had to fall back. */
     private val _planFallbackNotice = MutableStateFlow(false)
@@ -73,6 +66,7 @@ class SpeedReadingEngine @Inject constructor(
     val planFallbackNotice: StateFlow<Boolean> = _planFallbackNotice.asStateFlow()
 
     /** Clears [planFallbackNotice] once the UI has told the reader. */
+    @Synchronized
     fun consumePlanFallbackNotice() {
         _planFallbackNotice.value = false
     }
@@ -86,52 +80,39 @@ class SpeedReadingEngine @Inject constructor(
 
     val currentSectionTitle: StateFlow<String> = _currentSectionTitle.asStateFlow()
 
-    // Single immutable snapshot of every playback-relevant setting. The playback loop reads one
-    // snapshot per step, so a settings change from the UI thread can never combine an old chunk
-    // mode with a new WPM (or a stale typography requirement) inside a single step.
-    @Volatile private var config: EngineConfig = EngineConfig()
+    private var config = EngineConfig()
+    private var typographyPlans: List<RsvpPageTypographyPlan> = emptyList()
+    private var planPageRanges: List<RsvpPageRange> = emptyList()
+    private var timedOutPage: RsvpPageRange? = null
 
-    // Page typography plans (cache) and the pages the UI depends on being planned. The lists are
-    // immutable and swapped atomically through @Volatile references.
-    @Volatile private var typographyPlans: List<RsvpPageTypographyPlan> = emptyList()
+    // The last group completed, but its successor may still be waiting for an Auto Fit plan.
+    private var pendingAdvance: Int? = null
+    private var readingJob: Job? = null
+    private val playbackChanged = Channel<Unit>(Channel.CONFLATED)
 
-    @Volatile private var planCoverageRequired: Boolean = false
-
-    @Volatile private var planPageRanges: List<RsvpPageRange> = emptyList()
-
-    @Volatile private var readingJob: Job? = null
-
-    private val settingsChanged = Channel<Unit>(Channel.CONFLATED)
-
-    private val plansChanged = Channel<Unit>(Channel.CONFLATED)
-
+    @Synchronized
     fun setDocument(doc: ParsedDocument, startIndex: Int = 0) {
-        pause()
-
-        // Publish document and generation as one value: the playback loop snapshots this pair, so
-        // a chunk can never be computed from a document that has already been replaced.
-        documentState = DocumentState(doc, documentState.generation + 1)
-
-        typographyPlans = emptyList()
-        _currentWordIndex.value = startIndex.coerceIn(0, maxOf(0, doc.totalWords - 1))
-        groupTiming.reset()
-        updateCurrentWord()
-        plansChanged.trySend(Unit)
+        replaceDocument(doc, startIndex.coerceIn(0, maxOf(0, doc.totalWords - 1)))
     }
 
+    @Synchronized
     fun clearDocument() {
-        pause()
-        documentState = DocumentState(null, documentState.generation + 1)
-        typographyPlans = emptyList()
-        _currentWordIndex.value = 0
-        _currentWord.value = null
-        _currentChunk.value = null
-        _currentPdfPage.value = -1
-        _currentSectionTitle.value = ""
-        groupTiming.reset()
-        plansChanged.trySend(Unit)
+        replaceDocument(null, 0)
     }
 
+    private fun replaceDocument(doc: ParsedDocument?, index: Int) {
+        pause()
+        revision = RsvpPlanRevision(doc, revision.documentGeneration + 1)
+        typographyPlans = emptyList()
+        planPageRanges = emptyList()
+        pendingAdvance = null
+        timedOutPage = null
+        _planFallbackNotice.value = false
+        groupTiming.reset()
+        refreshDisplay(index)
+    }
+
+    @Synchronized
     fun applySettings(wpm: Int, pauseLevel: String, longWordDelay: Boolean, paraDelay: String, chunking: String) {
         val previous = config
         val updated = previous.copy(
@@ -143,76 +124,60 @@ class SpeedReadingEngine @Inject constructor(
         )
         if (updated == previous) return
 
-        // chunkMode is part of the chunk identity: a mode change reshapes the current chunk, so the
-        // group timing state must be discarded to avoid advancing with the old chunk's bounds
-        // (which silently skips words) and to re-time the freshly computed chunk.
-        val chunkingChanged = previous.chunkMode != updated.chunkMode
         config = updated
-
-        if (chunkingChanged) {
+        if (previous.chunkMode != updated.chunkMode) {
+            revision = RsvpPlanRevision(document, revision.documentGeneration)
             typographyPlans = emptyList()
+            timedOutPage = null
             groupTiming.reset()
+            // At a page boundary the preceding group has already completed. Retain its display
+            // while restarting the wait for the next page under the new revision.
+            refreshDisplay()
         }
-
-        updateCurrentWord()
-        settingsChanged.trySend(Unit)
+        playbackChanged.trySend(Unit)
     }
 
-    /**
-     * Apply cached current/next Auto Fit page plans.
-     *
-     * A cache-only update (for example the next page finishing in the background) must not restart
-     * the active group, so playback is only re-timed when the displayed group actually changed.
-     */
-    fun setTypographyPlans(plans: List<RsvpPageTypographyPlan>) {
-
-        if (typographyPlans == plans) return
-
+    /** Applies plans from the captured document and seek position, including next-page prefetch. */
+    @Synchronized
+    fun setTypographyPlans(revision: RsvpPlanRevision, plans: List<RsvpPageTypographyPlan>): Boolean {
+        if (this.revision !== revision) return false
+        if (typographyPlans == plans) return true
         typographyPlans = plans
-
-        val previousChunk = _currentChunk.value
-
-        updateCurrentWord()
-
-        plansChanged.trySend(Unit)
-
-        if (_isPlaying.value && previousChunk != _currentChunk.value) {
-
-            settingsChanged.trySend(Unit)
-
+        val previousDisplay = _display.value
+        refreshDisplay()
+        if (previousDisplay !== _display.value || pendingAdvance != null) {
+            playbackChanged.trySend(Unit)
         }
-
+        return true
     }
-
-    fun setTypographyPlan(plan: RsvpPageTypographyPlan?) = setTypographyPlans(listOfNotNull(plan))
 
     /**
      * Declares which pages must have a typography plan before playback may display or advance
      * through them. [pageRanges] limits the requirement to pages the UI actually plans, so
      * documents with uncovered words never stall.
      */
-    fun setPagePlanRequirement(required: Boolean, pageRanges: List<RsvpPageRange>) {
-
-        if (planCoverageRequired == required && planPageRanges == pageRanges) return
-
-        planCoverageRequired = required
-
-        planPageRanges = pageRanges
-
-        // Re-evaluate a pending wait immediately when the requirement is relaxed or replaced.
-        plansChanged.trySend(Unit)
-
+    @Synchronized
+    fun setPagePlanRequirement(revision: RsvpPlanRevision, required: Boolean, pageRanges: List<RsvpPageRange>) {
+        if (this.revision !== revision) return
+        val requiredRanges = if (required) pageRanges else emptyList()
+        if (planPageRanges == requiredRanges) return
+        planPageRanges = requiredRanges
+        timedOutPage = null
+        refreshDisplay()
+        playbackChanged.trySend(Unit)
     }
 
+    @Synchronized
     fun setWpm(newWpm: Int) {
         val updated = config.copy(wpm = newWpm.coerceAtLeast(1))
         if (updated != config) {
             config = updated
-            settingsChanged.trySend(Unit)
+            playbackChanged.trySend(Unit)
         }
     }
 
     /** Current settings snapshot; exposed for deterministic tests of the atomic publish. */
+    @Synchronized
     internal fun configSnapshot(): EngineConfig = config
 
     internal fun baseDelayMs(wpm: Int): Long = (60_000.0 / wpm.coerceAtLeast(1)).toLong()
@@ -225,180 +190,185 @@ class SpeedReadingEngine @Inject constructor(
     @Synchronized
     fun play() {
         val doc = document ?: return
+        if (doc.totalWords <= 0 || readingJob?.isActive == true) return
 
         // At the end of the document, restart from the beginning instead of a silent no-op, so
         // the play button never appears "dead" after finishing a book.
         if (_currentWordIndex.value >= doc.totalWords) {
-            _currentWordIndex.value = 0
-            groupTiming.reset()
-            updateCurrentWord()
+            resetPosition(0)
         }
-
-        // Guarded by the same monitor as pause(), so two concurrent play() calls can never start
-        // two loops that would each advance the index.
-        if (readingJob?.isActive == true) return
-
         _isPlaying.value = true
-        readingJob = playbackScope.launch { runPlaybackLoop() }
+        launchPlayback()
     }
 
-    /**
-     * Playback loop.
-     *
-     * Every step reads one immutable [EngineConfig] snapshot, so a settings change on the UI thread
-     * can never combine an old chunk mode with a new WPM inside a single step. The loop always
-     * restores a consistent stopped state in [finally], so a failure or cancellation can never
-     * leave `isPlaying = true` behind a dead loop.
-     */
+    private fun launchPlayback() {
+        val job = playbackScope.launch(start = CoroutineStart.LAZY) { runPlaybackLoop() }
+        readingJob = job
+        job.start()
+    }
+
+    private sealed interface PlaybackStep {
+        data class AwaitPlan(val revision: RsvpPlanRevision, val index: Int, val page: RsvpPageRange) : PlaybackStep
+        data object AwaitDraw : PlaybackStep
+        data class Expose(val display: RsvpDisplay, val config: EngineConfig, val durationMs: Long) : PlaybackStep
+    }
+
     private suspend fun runPlaybackLoop() {
         val job = currentCoroutineContext()[Job]
         try {
-            while (currentCoroutineContext().isActive && _isPlaying.value) {
-                val docState = documentState
-                val activeDocument = docState.document ?: break
-                val index = _currentWordIndex.value
-                if (index >= activeDocument.totalWords) {
-                    pause()
-                    break
+            while (currentCoroutineContext().isActive) {
+                val step = synchronized(this) {
+                    if (readingJob !== job) null else prepareStep()
+                } ?: break
+                when (step) {
+                    is PlaybackStep.AwaitPlan -> awaitPlanCoverage(step, job)
+                    PlaybackStep.AwaitDraw -> playbackChanged.receive()
+                    is PlaybackStep.Expose -> {
+                        val elapsed = step.durationMs == 0L || withTimeoutOrNull(step.durationMs) {
+                            playbackChanged.receive()
+                            false
+                        } ?: true
+                        synchronized(this) {
+                            if (readingJob === job) {
+                                val remaining = groupTiming.freezeSegment()
+                                if (elapsed && remaining == 0L && _display.value === step.display && config == step.config) {
+                                    completeExposure(step.display)
+                                }
+                            }
+                        }
+                    }
                 }
-
-                // Never display or advance through a page whose plan has not been prepared yet.
-                if (needsPlanFor(index) && !hasPlanCoverage(index)) {
-                    awaitPlanCoverage(index)
-                    continue
-                }
-
-                val stepConfig = config
-                val activeChunk = updateCurrentWord(stepConfig, docState)
-                if (activeChunk == null) {
-                    pause()
-                    break
-                }
-
-                val stepTiming = RsvpTimingSettings(
-                    wpm = stepConfig.wpm,
-                    smartPauseLevel = stepConfig.smartPauseLevel,
-                    longWordDelay = stepConfig.longWordDelayEnabled,
-                    paragraphDelayLevel = stepConfig.paragraphDelayLevel
-                )
-                val contentKey = RsvpGroupContentKey(
-                    documentGeneration = docState.generation,
-                    startIndex = activeChunk.startIndex,
-                    endExclusiveIndex = activeChunk.endExclusiveIndex,
-                    chunkMode = stepConfig.chunkMode
-                )
-                val fullDelay = chunkDisplayDurationMs(activeDocument, activeChunk, stepTiming)
-                val displayMs = groupTiming.startSegment(contentKey, stepTiming, fullDelay)
-
-                if (displayMs > 0L) {
-                    val elapsed = withTimeoutOrNull(displayMs) {
-                        settingsChanged.receive()
-                        false
-                    } ?: true
-                    groupTiming.freezeSegment()
-                    if (!elapsed) continue
-                } else {
-                    groupTiming.freezeSegment()
-                }
-
-                // The document or the position changed while this group was displayed: re-evaluate
-                // instead of advancing from a stale index.
-                if (documentState.generation != docState.generation ||
-                    _currentWordIndex.value != index
-                ) {
-                    continue
-                }
-
-                val nextWordIndex = activeChunk.endExclusiveIndex
-                if (nextWordIndex >= activeDocument.totalWords) {
-                    _currentWordIndex.value = activeDocument.totalWords
-                    pause()
-                    break
-                }
-
-                // Page boundary: keep the last prepared group visible and wait for the next plan
-                // instead of advancing into text that cannot be rendered yet.
-                if (needsPlanFor(nextWordIndex) && !hasPlanCoverage(nextWordIndex)) {
-                    awaitPlanCoverage(nextWordIndex)
-                    continue
-                }
-
-                _currentWordIndex.value = nextWordIndex
             }
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            // Fall through to finally: a failed step stops playback cleanly instead of leaving a
-            // dead loop that still reports isPlaying = true.
-        } finally {
-            // Only the loop that still owns readingJob may publish the stopped state. The check and
-            // the write happen under the same monitor as play()/pause(), so a pause + immediate
-            // play() can never have its new job stopped by the previous loop's teardown.
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
             synchronized(this) {
-                if (readingJob === job) {
-                    runCatching { groupTiming.freezeSegment() }
-                    _isPlaying.value = false
-                    _waitingForPlan.value = false
-                    readingJob = null
-                }
+                if (readingJob === job) groupTiming.reset()
             }
+            Logger.getLogger(javaClass.name).log(Level.WARNING, "RSVP playback stopped after a failed step", failure)
+        } finally {
+            synchronized(this) {
+                if (readingJob === job) pause()
+            }
+        }
+    }
+
+    private fun prepareStep(): PlaybackStep? {
+        val doc = document ?: return null
+        val index = pendingAdvance ?: _currentWordIndex.value
+        val requiredPage = requiredPageAt(index)
+        val plan = typographyPlanAt(index, requiredPage)
+        if (requiredPage != null && requiredPage != timedOutPage && plan == null) {
+            showWaiting(index)
+            return PlaybackStep.AwaitPlan(revision, index, requiredPage)
+        }
+
+        val active = displayAt(index, plan, requiredPage)
+        val chunk = active.chunk ?: return null
+        pendingAdvance = null
+        publishDisplay(active)
+        val publishedDisplay = _display.value
+        if (rendererAttached && renderedDisplay !== publishedDisplay) return PlaybackStep.AwaitDraw
+
+        val timing = RsvpTimingSettings(config.wpm, config.smartPauseLevel, config.longWordDelayEnabled, config.paragraphDelayLevel)
+        val key = RsvpGroupContentKey(revision.documentGeneration, chunk.startIndex, chunk.endExclusiveIndex, config.chunkMode)
+        val duration = groupTiming.startSegment(key, timing, chunkDisplayDurationMs(doc, chunk, timing))
+        if (!exposing) {
+            exposing = true
+            exposureListener?.onExposureStarted(doc, publishedDisplay.index)
+        }
+        return PlaybackStep.Expose(publishedDisplay, config, duration)
+    }
+
+    private fun completeExposure(display: RsvpDisplay) {
+        val chunk = checkNotNull(display.chunk)
+        val doc = checkNotNull(document)
+        exposureListener?.onChunkCompleted(chunk)
+        stopExposure()
+        if (chunk.endExclusiveIndex >= doc.totalWords) {
+            publishDisplay(display.copy(index = doc.totalWords))
+            pause()
+        } else {
+            pendingAdvance = chunk.endExclusiveIndex
+        }
+    }
+
+    @Synchronized
+    fun attachRenderer() {
+        rendererAttached = true
+        renderedDisplay = null
+        stopExposure()
+        playbackChanged.trySend(Unit)
+    }
+
+    @Synchronized
+    fun detachRenderer() {
+        pause()
+        rendererAttached = false
+        renderedDisplay = null
+    }
+
+    /** Called by the text layer after drawing this exact display. Late callbacks are harmless. */
+    @Synchronized
+    fun onDisplayRendered(display: RsvpDisplay) {
+        if (!rendererAttached || _display.value !== display || display.state == RsvpDisplayState.Waiting ||
+            renderedDisplay === display
+        ) return
+        renderedDisplay = display
+        playbackChanged.trySend(Unit)
+    }
+
+    private fun stopExposure() {
+        groupTiming.freezeSegment()
+        if (exposing) {
+            exposing = false
+            exposureListener?.onExposureStopped()
         }
     }
 
     @Synchronized
     fun pause() {
-
-        // Freeze the leftover time before stopping so resuming continues the same group.
-
-        if (_isPlaying.value) groupTiming.freezeSegment()
-
+        cancelPlayback()
         _isPlaying.value = false
+    }
 
-        _waitingForPlan.value = false
-
-        settingsChanged.trySend(Unit)
-
-        plansChanged.trySend(Unit)
-
-        readingJob?.cancel()
-
+    private fun cancelPlayback() {
+        stopExposure()
+        val job = readingJob
         readingJob = null
-
+        job?.cancel()
     }
 
+    @Synchronized
     fun seekTo(index: Int) {
-
         val maxIndex = maxOf(0, (document?.totalWords ?: 1) - 1)
-
-        _currentWordIndex.value = index.coerceIn(0, maxIndex)
-
-        // A seek always starts the group at the new position from its full duration.
-
-        groupTiming.reset()
-
-        updateCurrentWord()
-
-        // Keep playback running after a seek (skip buttons, sentence jumps, position slider).
-
-        // The reading loop re-reads the index on every iteration, so it picks up the new
-
-        // position; the channel signal just makes it start the new chunk immediately instead of
-
-        // waiting out the remainder of the old one.
-
-        if (_isPlaying.value) settingsChanged.trySend(Unit)
-
+        cancelPlayback()
+        resetPosition(index.coerceIn(0, maxIndex))
+        if (_isPlaying.value) launchPlayback()
     }
 
+    private fun resetPosition(index: Int) {
+        revision = RsvpPlanRevision(document, revision.documentGeneration)
+        pendingAdvance = null
+        timedOutPage = null
+        _planFallbackNotice.value = false
+        groupTiming.reset()
+        refreshDisplay(index)
+    }
+
+    @Synchronized
     internal fun isParagraphEndAfter(currentIndex: Int, nextIndex: Int): Boolean =
 
         checkIfEndOfParagraph(currentIndex, nextIndex)
 
+    @Synchronized
     fun skipWords(count: Int) {
 
         seekTo(_currentWordIndex.value + count)
 
     }
 
+    @Synchronized
     fun seekToPreviousSentence() {
         val doc = document ?: return
         if (doc.totalWords <= 0) return
@@ -417,6 +387,7 @@ class SpeedReadingEngine @Inject constructor(
         seekTo(target)
     }
 
+    @Synchronized
     fun seekToNextSentence() {
         val doc = document ?: return
         if (doc.totalWords <= 0) return
@@ -513,91 +484,94 @@ class SpeedReadingEngine @Inject constructor(
 
     }
 
-    /** Whether the UI plans this page, so playback must have its plan before showing it. */
-    private fun needsPlanFor(index: Int): Boolean =
+    private fun requiredPageAt(index: Int): RsvpPageRange? = planPageRanges.firstOrNull {
+        index in it.startIndex until it.endExclusiveIndex
+    }
 
-        planCoverageRequired && planPageRanges.any { index >= it.startIndex && index < it.endExclusiveIndex }
-
-    private fun hasPlanCoverage(index: Int): Boolean =
-
-        typographyPlans.any { plan ->
-
-            index >= plan.pageRange.startIndex && index < plan.pageRange.endExclusiveIndex &&
-
-                plan.chunks.any { index >= it.startIndex && index < it.endExclusiveIndex }
-
+    private fun typographyPlanAt(index: Int, requiredPage: RsvpPageRange?): RsvpPageTypographyPlan? =
+        typographyPlans.firstOrNull {
+            it.pageRange != timedOutPage && (requiredPage == null || it.pageRange == requiredPage) &&
+                index in it.pageRange.startIndex until it.pageRange.endExclusiveIndex
         }
 
-    /**
-     * Holds playback at [index] until the page plan arrives, without advancing any words.
-     *
-     * The wait is bounded. If the UI cannot produce a plan for this page (measurement keeps
-     * failing, the page is pathological, …) playback must not stay in "Sayfa hazırlanıyor…"
-     * forever. After [planWaitTimeoutMs] the plan requirement is dropped so the engine falls back
-     * to its own chunking, and [planFallbackNotice] tells the reader what happened.
-     */
-    private suspend fun awaitPlanCoverage(index: Int) {
-        if (!needsPlanFor(index) || hasPlanCoverage(index)) return
+    private fun stillWaiting(step: PlaybackStep.AwaitPlan, job: Job?): Boolean =
+        readingJob === job && revision === step.revision &&
+            (pendingAdvance ?: _currentWordIndex.value) == step.index &&
+            requiredPageAt(step.index) == step.page && timedOutPage != step.page &&
+            typographyPlanAt(step.index, step.page) == null
 
-        _waitingForPlan.value = true
-
-        try {
-            val planWaitTimeoutMs = 5_000L
-            val covered = withTimeoutOrNull(planWaitTimeoutMs) {
-                while (currentCoroutineContext().isActive && _isPlaying.value &&
-                    needsPlanFor(index) && !hasPlanCoverage(index)
-                ) {
-                    plansChanged.receive()
+    private suspend fun awaitPlanCoverage(step: PlaybackStep.AwaitPlan, job: Job?) {
+        val ready = withTimeoutOrNull(5_000L) {
+            while (synchronized(this) { stillWaiting(step, job) }) playbackChanged.receive()
+            true
+        }
+        if (ready == null) {
+            synchronized(this) {
+                if (stillWaiting(step, job)) {
+                    // Keep using fallback for this page, even if its plan arrives during a dwell.
+                    // Other pages keep their coverage requirement.
+                    timedOutPage = step.page
+                    pendingAdvance = null
+                    publishDisplay(displayAt(step.index, plan = null, page = step.page))
+                    _planFallbackNotice.value = true
                 }
-                true
-            } == true
-
-            if (!covered && _isPlaying.value && needsPlanFor(index) && !hasPlanCoverage(index)) {
-                setPagePlanRequirement(false, emptyList())
-                _planFallbackNotice.value = true
             }
-        } finally {
-            _waitingForPlan.value = false
         }
     }
 
-    private fun updateCurrentWord(): RsvpChunk? = updateCurrentWord(config, documentState)
+    private fun refreshDisplay(index: Int = _currentWordIndex.value) {
+        pendingAdvance?.let { nextIndex ->
+            showWaiting(nextIndex)
+            return
+        }
+        val page = requiredPageAt(index)
+        val plan = typographyPlanAt(index, page)
+        if (page != null && page != timedOutPage && plan == null) showWaiting(index)
+        else if (document?.totalWords == index && _display.value.revision.document === document) {
+            // Preserve the last visible group at the end of the book.
+            publishDisplay(_display.value.copy(revision = revision))
+        } else publishDisplay(displayAt(index, plan, page))
+    }
 
-    private fun updateCurrentWord(stepConfig: EngineConfig, docState: DocumentState): RsvpChunk? {
-        val doc = docState.document ?: return null
+    private fun showWaiting(index: Int) {
+        val previous = _display.value
+        val waiting = if (pendingAdvance != null) {
+            previous.copy(revision = revision, state = RsvpDisplayState.Waiting, waitingForIndex = index)
+        } else {
+            RsvpDisplay(revision, index, null, RsvpDisplayState.Waiting, waitingForIndex = index)
+        }
+        publishDisplay(waiting)
+    }
 
-        val currentIndex = _currentWordIndex.value
-
-        // Context tracking: O(log n) section lookup instead of a linear section scan per step.
-        doc.getSectionAt(currentIndex)?.let { section ->
-            _currentPdfPage.value = section.sourcePage
-            _currentSectionTitle.value = section.title
+    private fun displayAt(index: Int, plan: RsvpPageTypographyPlan?, page: RsvpPageRange?): RsvpDisplay {
+        val plannedChunk = plan?.chunks?.firstOrNull { index in it.startIndex until it.endExclusiveIndex }
+        if (plan != null && plannedChunk != null) {
+            val chunk = if (plannedChunk.startIndex == index) plannedChunk else RsvpChunk(
+                index, plannedChunk.words.drop(index - plannedChunk.startIndex), plannedChunk.endExclusiveIndex
+            )
+            return RsvpDisplay(revision, index, chunk, RsvpDisplayState.Planned, plan.fontSizeSp)
         }
 
-        val pagePlan = typographyPlans.firstOrNull {
-            currentIndex in it.pageRange.startIndex until it.pageRange.endExclusiveIndex
+        val fallback = document?.let { RsvpChunkManager.computeChunk(it, index, config.chunkMode) }
+        // A fallback group can't consume the first word of a different, unprepared page.
+        val boundary = page?.endExclusiveIndex ?: planPageRanges.firstOrNull { it.startIndex > index }?.startIndex
+        val chunk = fallback?.takeIf { it.size > 0 }?.let {
+            if (boundary != null && boundary in (it.startIndex + 1) until it.endExclusiveIndex) {
+                RsvpChunk(it.startIndex, it.words.take(boundary - it.startIndex), boundary)
+            } else it
         }
+        return RsvpDisplay(revision, index, chunk, RsvpDisplayState.Fallback)
+    }
 
-        val plannedChunk = pagePlan?.chunks
-            ?.firstOrNull { currentIndex in it.startIndex until it.endExclusiveIndex }
-            ?.let { planned ->
-                if (planned.startIndex == currentIndex) {
-                    planned
-                } else {
-                    RsvpChunk(
-                        startIndex = currentIndex,
-                        words = planned.words.drop(currentIndex - planned.startIndex),
-                        endExclusiveIndex = planned.endExclusiveIndex
-                    )
-                }
-            }
-
-        val chunk = plannedChunk
-            ?: RsvpChunkManager.computeChunk(doc, currentIndex, stepConfig.chunkMode)
-
-        _currentChunk.value = chunk
-        _currentWord.value = ParsedWord(text = chunk.text, globalIndex = chunk.startIndex)
-        return chunk
+    private fun publishDisplay(display: RsvpDisplay) {
+        if (_display.value == display) return
+        stopExposure()
+        renderedDisplay = null
+        val section = document?.getSectionAt(display.chunk?.startIndex ?: display.index)
+        _currentPdfPage.value = section?.sourcePage ?: -1
+        _currentSectionTitle.value = section?.title.orEmpty()
+        _display.value = display
+        _currentWordIndex.value = display.index
     }
 
     private fun checkIfEndOfParagraph(currentIndex: Int, nextIndex: Int): Boolean {

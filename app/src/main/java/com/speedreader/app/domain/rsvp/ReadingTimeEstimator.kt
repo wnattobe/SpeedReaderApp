@@ -1,7 +1,13 @@
 package com.speedreader.app.domain.rsvp
 
 import com.speedreader.app.domain.model.ParsedDocument
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlin.math.ceil
 
 data class ReadingTimeEstimate(
     val totalWords: Int,
@@ -12,57 +18,58 @@ data class ReadingTimeEstimate(
     val estimatedDurationMs: Long
 )
 
-class ReadingTimeEstimator(
-    private val smartPauseCalculator: SmartPauseCalculator = SmartPauseCalculator()
+/** Remaining costs in baseline-word units, independent of WPM and the current position. */
+internal class ReadingTimeCosts(
+    val document: ParsedDocument,
+    private val remainingCosts: DoubleArray
 ) {
     fun estimate(
-        document: ParsedDocument,
         currentWordIndex: Int,
         wpm: Int,
-        smartPauseLevel: String,
-        longWordDelayEnabled: Boolean,
-        paragraphDelayLevel: String,
         nowMillis: Long = System.currentTimeMillis()
     ): ReadingTimeEstimate? {
-        if (document.totalWords <= 0 || wpm <= 0) return null
+        if (wpm <= 0) return null
 
         val current = currentWordIndex.coerceIn(0, document.totalWords)
         val remaining = document.totalWords - current
-        val remainingMs = estimateRemainingWords(document, current, wpm, smartPauseLevel, longWordDelayEnabled, paragraphDelayLevel) ?: return null
+        val remainingMs = (remainingCosts[current] * 60_000.0 / wpm).toLong()
 
-        val remainingMinutes = if (remaining == 0) 0L else kotlin.math.ceil(remainingMs / 60_000.0).toLong().coerceAtLeast(1)
-        val completionTime = if (remaining == 0) null else java.text.SimpleDateFormat("HH:mm", Locale.getDefault())
-            .format(java.util.Date(nowMillis + remainingMs))
+        val remainingMinutes = if (remaining == 0) 0L else ceil(remainingMs / 60_000.0).toLong().coerceAtLeast(1)
+        val completionTime = if (remaining == 0) null else SimpleDateFormat("HH:mm", Locale.getDefault())
+            .format(Date(nowMillis + remainingMs))
         return ReadingTimeEstimate(document.totalWords, current, remaining, remainingMinutes, completionTime, remainingMs)
     }
+}
 
-    fun estimateRemainingWords(
+class ReadingTimeEstimator(
+    private val smartPauseCalculator: SmartPauseCalculator = SmartPauseCalculator()
+) {
+    internal suspend fun precompute(
         document: ParsedDocument,
-        currentWordIndex: Int,
-        wpm: Int,
         smartPauseLevel: String,
         longWordDelayEnabled: Boolean,
         paragraphDelayLevel: String
-    ): Long? {
-        if (document.totalWords <= 0 || wpm <= 0) return null
-        val current = currentWordIndex.coerceIn(0, document.totalWords)
-        val baseDelay = 60_000.0 / wpm
-        var totalMs = 0.0
-        val pauseCalculator = smartPauseCalculator
-        for (index in current until document.totalWords) {
-            val word = document.getWordAt(index) ?: return null
-            totalMs += baseDelay * pauseCalculator.getDelayMultiplier(
-                word.text,
-                document.getWordAt(index + 1)?.text,
+    ): ReadingTimeCosts? = withContext(Dispatchers.Default) {
+        if (document.totalWords <= 0) return@withContext null
+
+        val remainingCosts = DoubleArray(document.totalWords + 1)
+        val paragraphCost = smartPauseCalculator.getParagraphDelayMultiplier(paragraphDelayLevel)
+        var nextWord: String? = null
+        for (index in document.totalWords - 1 downTo 0) {
+            ensureActive()
+            val word = document.getWordAt(index)?.text ?: return@withContext null
+            val wordCost = smartPauseCalculator.getDelayMultiplier(
+                word,
+                nextWord,
                 smartPauseLevel,
                 longWordDelayEnabled,
                 paragraphDelayLevel
             )
-            if (index in document.paragraphEndWordIndices) {
-                totalMs += baseDelay * pauseCalculator.getParagraphDelayMultiplier(paragraphDelayLevel)
-            }
+            val extra = if (index in document.paragraphEndWordIndices) paragraphCost else 0f
+            remainingCosts[index] = remainingCosts[index + 1] + wordCost + extra
+            nextWord = word
         }
-        return totalMs.toLong()
+        ReadingTimeCosts(document, remainingCosts)
     }
 
     companion object {

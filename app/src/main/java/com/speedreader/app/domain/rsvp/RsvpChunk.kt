@@ -1,6 +1,8 @@
 package com.speedreader.app.domain.rsvp
 
 import com.speedreader.app.domain.model.ParsedDocument
+import com.speedreader.app.domain.text.graphemeRanges
+import com.speedreader.app.domain.text.isWhitespaceAt
 
 data class RsvpChunk(
     val startIndex: Int,
@@ -235,17 +237,8 @@ object RsvpChunkManager {
      * Calculates grapheme cluster length starting at [startIndex] to guarantee
      * Unicode combining marks, decomposed diacritics, and surrogate pairs are never split.
      */
-    fun getGraphemeClusterLength(text: String, startIndex: Int): Int {
-        if (text.isEmpty() || startIndex !in text.indices) return 0
-        val it = java.text.BreakIterator.getCharacterInstance()
-        it.setText(text)
-        val nextBoundary = it.following(startIndex)
-        return if (nextBoundary != java.text.BreakIterator.DONE && nextBoundary > startIndex) {
-            (nextBoundary - startIndex).coerceAtMost(text.length - startIndex)
-        } else {
-            if (Character.isHighSurrogate(text[startIndex]) && startIndex + 1 < text.length) 2 else 1
-        }
-    }
+    fun getGraphemeClusterLength(text: String, startIndex: Int): Int =
+        text.graphemeRanges().firstOrNull { it.first == startIndex }?.let { it.last - it.first + 1 } ?: 0
 
     /**
      * Determines the focal alignment anchor and unified focal glyph for a given word group and mode.
@@ -261,19 +254,17 @@ object RsvpChunkManager {
     ): RsvpAnchor {
         val joinedText = words.joinToString(" ")
         if (words.isEmpty() || joinedText.isBlank()) return RsvpAnchor.GroupCenter
+        val graphemes = joinedText.graphemeRanges()
+        fun glyphAt(offset: Int): RsvpFocalGlyph {
+            val range = graphemes.first { offset in it }
+            return RsvpFocalGlyph(range.first, range.last + 1, joinedText.substring(range))
+        }
 
         // Mode 1: Single Word mode always preserves established single-word ORP calculation
         if (words.size == 1 || chunkMode == "Tek Kelime") {
-            val w = words[0]
-            val orp = orpCalculator.calculateORPIndex(w).coerceIn(0, maxOf(0, w.length - 1))
-            val safeOrp = findSafeNonWhitespaceOffset(joinedText, orp)
-            val len = getGraphemeClusterLength(joinedText, safeOrp).coerceAtLeast(1).coerceAtMost(joinedText.length - safeOrp)
-            val glyph = RsvpFocalGlyph(
-                startIndex = safeOrp,
-                endExclusive = safeOrp + len,
-                selectedCharacter = joinedText.substring(safeOrp, safeOrp + len)
-            )
-            return RsvpAnchor.OrpChar(safeOrp, glyph)
+            val orp = orpCalculator.calculateORPIndex(words[0])
+            val glyph = glyphAt(safeNonWhitespaceOffset(joinedText, graphemes, orp))
+            return RsvpAnchor.OrpChar(glyph.startIndex, glyph)
         }
 
         // Mode 2: Multi-Word Groups (Two-Word, Three-Word, Smart Group, 4+ Words)
@@ -287,12 +278,14 @@ object RsvpChunkManager {
             val start = currentOffset
             val end = start + w.length
             ranges.add(start until end)
-            val orpInWord = orpCalculator.calculateORPIndex(w).coerceIn(0, maxOf(0, w.length - 1))
-            candidateOrps.add(start + orpInWord)
+            if (w.isNotBlank()) {
+                val orp = start + orpCalculator.calculateORPIndex(w)
+                candidateOrps.add(safeNonWhitespaceOffset(joinedText, graphemes, orp))
+            }
             currentOffset = end + 1 // accounts for space between words
         }
 
-        val opticalIndex = findOpticalFocalIndex(joinedText, words, candidateOrps)
+        val opticalIndex = findOpticalFocalIndex(joinedText, graphemes, candidateOrps)
 
         // For Three-Word mode, maintain middle-word reading principle if middleOrp is within
         // reasonable optical distance (<= 2 chars) of group center.
@@ -301,32 +294,20 @@ object RsvpChunkManager {
             val w2 = words[1]
             val startChar = w1.length + 1
             val endChar = startChar + w2.length
-            val middleOrp = startChar + orpCalculator.calculateORPIndex(w2).coerceIn(0, maxOf(0, w2.length - 1))
-            val safeMiddleOrp = findSafeNonWhitespaceOffset(joinedText, middleOrp)
+            val middleOrp = startChar + orpCalculator.calculateORPIndex(w2)
+            val safeMiddleOrp = safeNonWhitespaceOffset(joinedText, graphemes, middleOrp)
             val chosenFocal = if (kotlin.math.abs(safeMiddleOrp - opticalIndex) <= 2) {
                 safeMiddleOrp
             } else {
                 opticalIndex
             }
-            val safeFocal = findSafeNonWhitespaceOffset(joinedText, chosenFocal)
-            val len = getGraphemeClusterLength(joinedText, safeFocal).coerceAtLeast(1).coerceAtMost(joinedText.length - safeFocal)
-            val glyph = RsvpFocalGlyph(
-                startIndex = safeFocal,
-                endExclusive = safeFocal + len,
-                selectedCharacter = joinedText.substring(safeFocal, safeFocal + len)
-            )
-            return RsvpAnchor.WordSpan(startChar, endChar, safeFocal, glyph)
+            val glyph = glyphAt(chosenFocal)
+            return RsvpAnchor.WordSpan(startChar, endChar, glyph.startIndex, glyph)
         }
 
         // For Two-Word, Smart Group, or N-word groups, construct MultiWord
-        val safeFocalIndex = findSafeNonWhitespaceOffset(joinedText, opticalIndex)
-        val len = getGraphemeClusterLength(joinedText, safeFocalIndex).coerceAtLeast(1).coerceAtMost(joinedText.length - safeFocalIndex)
-        val glyph = RsvpFocalGlyph(
-            startIndex = safeFocalIndex,
-            endExclusive = safeFocalIndex + len,
-            selectedCharacter = joinedText.substring(safeFocalIndex, safeFocalIndex + len)
-        )
-        return RsvpAnchor.MultiWord(candidateOrps, ranges, safeFocalIndex, glyph)
+        val glyph = glyphAt(opticalIndex)
+        return RsvpAnchor.MultiWord(candidateOrps, ranges, glyph.startIndex, glyph)
     }
 
     /**
@@ -351,105 +332,56 @@ object RsvpChunkManager {
      * 4. Selecting the candidate whose center minimizes distance to C, with an affinity bonus
      *    for word-level ORPs when they reside within the balanced central optical zone.
      */
-    fun findOpticalFocalIndex(
+    private fun findOpticalFocalIndex(
         joinedText: String,
-        words: List<String> = emptyList(),
-        candidateOrps: List<Int> = emptyList()
+        graphemes: List<IntRange>,
+        candidateOrps: List<Int>
     ): Int {
-        if (joinedText.isBlank()) return 0
-        val n = joinedText.length
+        val visible = graphemes.indices.filterNot { joinedText.isWhitespaceAt(graphemes[it].first) }
+        if (visible.isEmpty()) return 0
 
-        // Calculate running optical bounds
-        val startPositions = FloatArray(n)
-        val endPositions = FloatArray(n)
-        val centerPositions = FloatArray(n)
-        var curr = 0.0f
-        for (i in 0 until n) {
-            val w = opticalCharWidth(joinedText[i])
-            startPositions[i] = curr
-            endPositions[i] = curr + w
-            centerPositions[i] = curr + (w / 2.0f)
-            curr += w
+        val positions = FloatArray(graphemes.size + 1)
+        for ((index, range) in graphemes.withIndex()) {
+            positions[index + 1] = positions[index] + opticalCharWidth(joinedText[range.first])
         }
+        val opticalCenter = (positions[visible.first()] + positions[visible.last() + 1]) / 2f
 
-        var firstVis = 0
-        while (firstVis < n && joinedText[firstVis].isWhitespace()) {
-            firstVis++
-        }
-        var lastVis = n - 1
-        while (lastVis >= 0 && joinedText[lastVis].isWhitespace()) {
-            lastVis--
-        }
-        if (firstVis > lastVis) return 0
+        val boundaryPunctuation = ".,!?;:'\"-—()[]{}«»"
+        val candidates = visible.filterNot { index ->
+            joinedText[graphemes[index].first] in boundaryPunctuation &&
+                (index == 0 || index == graphemes.lastIndex ||
+                    joinedText.isWhitespaceAt(graphemes[index - 1].first) ||
+                    joinedText.isWhitespaceAt(graphemes[index + 1].first))
+        }.ifEmpty { visible }
 
-        val leftBound = startPositions[firstVis]
-        val rightBound = endPositions[lastVis]
-        val opticalCenter = (leftBound + rightBound) / 2.0f
-
-        // Candidate filtering: exclude whitespace and boundary punctuation
-        val boundaryPunctuation = setOf('.', ',', '!', '?', ';', ':', '\'', '"', '-', '—', '(', ')', '[', ']', '{', '}', '«', '»')
-        val eligibleCandidates = mutableListOf<Int>()
-
-        for (i in firstVis..lastVis) {
-            val c = joinedText[i]
-            if (c.isWhitespace()) continue
-
-            // Exclude boundary punctuation (punctuation with adjacent space or at start/end of string)
-            if (c in boundaryPunctuation) {
-                val isPrevSpace = (i == 0 || joinedText[i - 1].isWhitespace())
-                val isNextSpace = (i == n - 1 || joinedText[i + 1].isWhitespace())
-                if (isPrevSpace || isNextSpace) {
-                    continue
-                }
-            }
-            eligibleCandidates.add(i)
-        }
-
-        val candidates = if (eligibleCandidates.isNotEmpty()) {
-            eligibleCandidates
-        } else {
-            (firstVis..lastVis).filter { !joinedText[it].isWhitespace() }
-        }
-
-        if (candidates.isEmpty()) return 0
-
-        var bestIndex = candidates[0]
+        var bestOffset = graphemes[candidates.first()].first
         var minCost = Float.MAX_VALUE
-
-        for (idx in candidates) {
-            val gCenter = centerPositions[idx]
-            val dist = kotlin.math.abs(gCenter - opticalCenter)
-            val c = joinedText[idx]
-            val penalty = if (c.isLetterOrDigit()) 0.0f else 0.5f
-            val orpBonus = if (idx in candidateOrps) 0.75f else 0.0f
+        for (index in candidates) {
+            val offset = graphemes[index].first
+            val center = (positions[index] + positions[index + 1]) / 2f
+            val dist = kotlin.math.abs(center - opticalCenter)
+            val penalty = if (Character.isLetterOrDigit(joinedText.codePointAt(offset))) 0f else 0.5f
+            val orpBonus = if (offset in candidateOrps) 0.75f else 0f
             val cost = dist - orpBonus + penalty
             if (cost < minCost - 0.001f) {
                 minCost = cost
-                bestIndex = idx
+                bestOffset = offset
             }
         }
-
-        return bestIndex
+        return bestOffset
     }
 
     /**
      * Ensures an anchor offset never points to whitespace by checking surrounding characters.
      */
-    fun findSafeNonWhitespaceOffset(text: String, desiredOffset: Int): Int {
+    fun findSafeNonWhitespaceOffset(text: String, desiredOffset: Int): Int =
+        safeNonWhitespaceOffset(text, text.graphemeRanges(), desiredOffset)
+
+    private fun safeNonWhitespaceOffset(text: String, graphemes: List<IntRange>, desiredOffset: Int): Int {
         if (text.isEmpty()) return 0
         val clamped = desiredOffset.coerceIn(0, text.length - 1)
-        if (!text[clamped].isWhitespace()) {
-            return clamped
-        }
-        var left = clamped - 1
-        var right = clamped + 1
-        while (left >= 0 || right < text.length) {
-            if (left >= 0 && !text[left].isWhitespace()) return left
-            if (right < text.length && !text[right].isWhitespace()) return right
-            left--
-            right++
-        }
-        return clamped
+        return graphemes.asSequence().filterNot { text.isWhitespaceAt(it.first) }
+            .minByOrNull { kotlin.math.abs(clamped - clamped.coerceIn(it)) }?.first ?: 0
     }
 
     /**

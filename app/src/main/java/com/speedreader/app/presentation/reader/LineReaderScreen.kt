@@ -79,7 +79,6 @@ import com.speedreader.app.domain.rsvp.ReadingTimeEstimator
 import com.speedreader.app.domain.reader.EyeGuideMotion
 import com.speedreader.app.domain.reader.ReadingGuide
 import com.speedreader.app.domain.reader.ReadingGuideCursor
-import com.speedreader.app.domain.reader.ReadingGuidePlan
 
 import com.speedreader.app.domain.reader.eyeGuideProgress
 
@@ -94,6 +93,7 @@ import com.speedreader.app.domain.reader.eyeGuidePosition
 import com.speedreader.app.domain.reader.eyeGuideActiveRow
 
 import com.speedreader.app.domain.reader.eyeGuideActiveLine
+import com.speedreader.app.domain.reader.eyeGuideCompletedWords
 
 import com.speedreader.app.domain.reader.eyeGuideProgressAtLineStart
 
@@ -156,6 +156,7 @@ fun LineReaderScreen(
     val document by viewModel.document.collectAsState()
 
     val savedGlobalIndex by viewModel.savedGlobalIndex.collectAsState()
+    val savedPdfPage by viewModel.savedPdfPage.collectAsState()
 
     // Settings
 
@@ -213,8 +214,6 @@ fun LineReaderScreen(
 
     var isPlaying by remember { mutableStateOf(false) }
 
-    var totalLines by remember { mutableStateOf(0) }
-
     var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
 
     
@@ -244,12 +243,6 @@ fun LineReaderScreen(
 
     var currentPageIndex by remember { mutableStateOf(0) }
 
-    val smartPauseLevel by viewModel.settingsRepository.rsvpSmartPauseLevelFlow.collectAsState(initial = "Normal")
-
-    val longWordDelay by viewModel.settingsRepository.rsvpLongWordDelayFlow.collectAsState(initial = true)
-
-    val paragraphDelay by viewModel.settingsRepository.rsvpParagraphDelayFlow.collectAsState(initial = "Normal")
-
     val currentPage = pages.getOrNull(currentPageIndex)
 
     // ---- Animated reading guide (Guide mode) ----
@@ -258,71 +251,53 @@ fun LineReaderScreen(
     val guideThickness by viewModel.settingsRepository.readingGuideThicknessFlow.collectAsState(initial = 3f)
     val guideGlow by viewModel.settingsRepository.readingGuideGlowFlow.collectAsState(initial = 0.6f)
 
-    var guidePlan by remember { mutableStateOf<ReadingGuidePlan?>(null) }
     var guideCursor by remember { mutableStateOf<ReadingGuideCursor?>(null) }
 
-    val guidePageText = remember(currentPageIndex, pages) {
-        pages.getOrNull(currentPageIndex)?.paragraphs?.joinToString("\n\n").orEmpty()
+    val pageText = remember(currentPage) { currentPage?.paragraphs?.joinToString("\n\n").orEmpty() }
+    val layoutForPage = textLayoutResult?.takeIf { it.layoutInput.text.text == pageText }
+    val guidePlan = remember(layoutForPage, pageText, mode) {
+        if (mode == "Guide" && layoutForPage != null) ReadingGuidePlanBuilder.build(layoutForPage, pageText) else null
     }
-
-    // The plan is rebuilt from the real laid-out text geometry whenever the layout changes.
-    LaunchedEffect(textLayoutResult, guidePageText, fontSizeSp, lineSpacing, fontFamilyName, mode) {
-        if (mode != "Guide") {
-            guidePlan = null
-            guideCursor = null
-            return@LaunchedEffect
-        }
-        val layout = textLayoutResult
-        guidePlan = if (layout != null && guidePageText.isNotEmpty()) {
-            ReadingGuidePlanBuilder.build(layout, guidePageText)
-        } else null
+    val pageLineCounts = remember(guidePlan, layoutForPage, pageText) {
+        guidePlan?.lines?.map { it.words.size } ?: layoutForPage?.lineWordCounts(pageText).orEmpty()
     }
 
     // While paused, seeking / page changes must move the guide without any playback running.
     LaunchedEffect(pageProgress, currentPageIndex, mode, guidePlan, isPlaying) {
         if (mode != "Guide" || isPlaying) return@LaunchedEffect
-        val plan = guidePlan ?: return@LaunchedEffect
-        guideCursor = ReadingGuide.cursorAt(plan, ReadingGuide.consumedWeightAt(plan, pageProgress * plan.totalWords))
+        guideCursor = guidePlan?.let { plan ->
+            ReadingGuide.cursorAt(plan, ReadingGuide.consumedWeightAt(plan, pageProgress * plan.totalWords))
+        }
     }
 
-    val currentPageWords = currentPage?.wordCount() ?: 0
+    val currentPageWords = remember(currentPage) { currentPage?.wordCount() ?: 0 }
 
-    val currentWordIndex = currentPage?.let { it.startGlobalIndex + (pageProgress * currentPageWords).toInt() }
+    val currentWordIndex = currentPage?.let { it.startGlobalIndex + eyeGuideCompletedWords(pageProgress, currentPageWords) }
 
-    val sampledWordIndex = if (showControls && currentWordIndex != null) (currentWordIndex / 50) * 50 else null
-
-    val readingEstimate = remember(document, sampledWordIndex, showControls, wpm, smartPauseLevel, longWordDelay, paragraphDelay) {
-
-        if (showControls && document != null && currentWordIndex != null && document!!.totalWords > 0) {
-
-            ReadingTimeEstimator().estimate(document!!, currentWordIndex, wpm, smartPauseLevel, longWordDelay, paragraphDelay)
-
+    val readingTimeCosts by viewModel.readingTimeCosts.collectAsState()
+    val readingEstimate = remember(readingTimeCosts, document, currentWordIndex, showControls, wpm) {
+        if (showControls && currentWordIndex != null) {
+            readingTimeCosts?.takeIf { it.document === document }?.estimate(currentWordIndex, wpm)
         } else null
-
     }
 
     LaunchedEffect(document, fontSizeSp, isLoading) {
 
         if (isLoading) return@LaunchedEffect
         val doc = document ?: return@LaunchedEffect
+        val resumePdfPage = currentPage?.sourcePdfPage ?: savedPdfPage
+        val restorePdfPage = currentPage == null && doc.isPdf && resumePdfPage > 0
         val resumeIndex = currentWordIndex ?: savedGlobalIndex
         val newPages = PaginationEngine.paginate(doc, fontSizeSp)
 
         pages = newPages
+        currentPageIndex = newPages.pageIndexForPosition(resumeIndex, resumePdfPage)
 
-        val targetIndex = newPages.indexOfFirst { page ->
-
-            resumeIndex >= page.startGlobalIndex && resumeIndex < page.startGlobalIndex + page.wordCount()
-
-        }.coerceAtLeast(0)
-
-        currentPageIndex = targetIndex
-
-        val targetPage = newPages.getOrNull(targetIndex)
+        val targetPage = newPages.getOrNull(currentPageIndex)
 
         val wordsOnTargetPage = targetPage?.wordCount() ?: 0
 
-        pageProgress = if (targetPage != null && wordsOnTargetPage > 0) {
+        pageProgress = if (!restorePdfPage && targetPage != null && wordsOnTargetPage > 0) {
 
             (resumeIndex - targetPage.startGlobalIndex).coerceIn(0, wordsOnTargetPage).toFloat() / wordsOnTargetPage
 
@@ -345,78 +320,41 @@ fun LineReaderScreen(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-
-    DisposableEffect(lifecycleOwner, mode) {
-
+    val tracker = viewModel.sessionTracker
+    val sessionOwner = viewModel.sessionOwner
+    val latestReadingIndex by rememberUpdatedState(currentWordIndex)
+    DisposableEffect(lifecycleOwner, sessionOwner) {
         val observer = LifecycleEventObserver { _, event ->
-
             if (event == Lifecycle.Event.ON_PAUSE) {
-
-                viewModel.sessionTracker.pause()
-
-            } else if (event == Lifecycle.Event.ON_RESUME && isPlaying) {
-
-                viewModel.sessionTracker.resume()
-
+                isPlaying = false
+                tracker.pause(sessionOwner)
             }
-
         }
-
         lifecycleOwner.lifecycle.addObserver(observer)
-
-        
-
         onDispose {
-
             lifecycleOwner.lifecycle.removeObserver(observer)
-
-            viewModel.sessionTracker.finishSession()
-
+            latestReadingIndex?.let { tracker.updateProgress(it, sessionOwner) }
+            tracker.finishSession(owner = sessionOwner)
         }
-
     }
 
-    LaunchedEffect(isPlaying, mode) {
-
-        if (isPlaying) {
-
-            val bookUri = viewModel.bookUriString
-
-            val bookTitle = document?.title ?: "Bilinmeyen Kitap"
-
-            // The session must record the real document type: this screen reads both EPUB and PDF.
-            val docType = if (document?.isPdf == true) "PDF" else "EPUB"
-
-            
-
-            val page = pages.getOrNull(currentPageIndex)
-
-            val currentWordGlobal = (page?.startGlobalIndex ?: 0) + ((pageProgress * (page?.paragraphs?.sumOf { p -> p.split(Regex("\\s+")).size } ?: 1)).toInt())
-
-            
-
-            viewModel.sessionTracker.startOrUpdateSession(
-
-                bookUri = bookUri,
-
-                bookTitle = bookTitle,
-
-                documentType = docType,
-
+    val readyToRead = isPlaying && currentPageWords > 0 && layoutForPage != null &&
+        (mode != "Guide" || (guidePlan?.totalWeight ?: 0f) > 0f)
+    LaunchedEffect(readyToRead, document, mode) {
+        val doc = document
+        val index = currentWordIndex
+        if (readyToRead && doc != null && index != null) {
+            tracker.startOrUpdateSession(
+                bookUri = viewModel.bookUriString,
+                bookTitle = doc.title,
+                documentType = if (doc.isPdf) "PDF" else "EPUB",
                 readingMode = mode,
-
-                startWord = currentWordGlobal
-
+                startWord = index,
+                owner = sessionOwner
             )
-
-            viewModel.sessionTracker.resume()
-
         } else {
-
-            viewModel.sessionTracker.pause()
-
+            tracker.pause(sessionOwner)
         }
-
     }
 
     
@@ -427,7 +365,7 @@ fun LineReaderScreen(
 
             val page = pages[currentPageIndex]
 
-            viewModel.saveProgress(page.startGlobalIndex, page.sourcePdfPage, document?.totalSourcePages ?: -1)
+            viewModel.saveProgress(currentWordIndex ?: page.startGlobalIndex, page.sourcePdfPage, document?.totalSourcePages ?: -1)
 
         }
 
@@ -445,19 +383,17 @@ fun LineReaderScreen(
 
     }
 
-    val activeLineForScroll = remember(textLayoutResult, currentPage, pageProgress, mode, guideCursor) {
-        val layout = textLayoutResult
-        val page = currentPage
+    val activeLineForScroll = remember(layoutForPage, pageLineCounts, pageProgress, mode, guideCursor) {
         if (mode == "Guide") {
-            guideCursor?.lineIndex
-        } else if (mode == "Line" && layout != null && page != null) {
-            eyeGuideActiveLine(layout.lineWordCounts(page.paragraphs.joinToString("\n\n")), pageProgress)
+            guideCursor?.lineIndex?.takeIf { it in pageLineCounts.indices }
+        } else if (mode == "Line") {
+            eyeGuideActiveLine(pageLineCounts, pageProgress)
         } else null
     }
 
     LaunchedEffect(activeLineForScroll, currentPageIndex, mode, textViewportHeight) {
         if ((mode != "Line" && mode != "Guide") || textViewportHeight <= 0) return@LaunchedEffect
-        val layout = textLayoutResult ?: return@LaunchedEffect
+        val layout = layoutForPage ?: return@LaunchedEffect
         val activeLine = activeLineForScroll ?: return@LaunchedEffect
         val top = layout.getLineTop(activeLine).toInt()
         val bottom = layout.getLineBottom(activeLine).toInt()
@@ -467,22 +403,38 @@ fun LineReaderScreen(
         }
     }
 
-    LaunchedEffect(isPlaying, currentPageIndex, playbackResetKey, mode, guidePlan) {
+    LaunchedEffect(readyToRead, currentPage, currentPageIndex, playbackResetKey, mode, guidePlan) {
+        val playbackPage = currentPage ?: return@LaunchedEffect
+        if (!readyToRead) return@LaunchedEffect
+        val playbackPageIndex = currentPageIndex
+        val resetKey = playbackResetKey
+        val wordsInPage = guidePlan?.totalWords ?: currentPageWords
+        var countedWords = eyeGuideCompletedWords(pageProgress, wordsInPage)
+
+        fun stillReadingPage(): Boolean = isPlaying && currentPageIndex == playbackPageIndex &&
+            playbackResetKey == resetKey && pages.getOrNull(playbackPageIndex) == playbackPage
+
+        fun recordCompletedWords(completedWords: Int) {
+            if (completedWords <= countedWords) return
+            tracker.recordReadingProgress(
+                playbackPage.startGlobalIndex + countedWords,
+                playbackPage.startGlobalIndex + completedWords,
+                sessionOwner
+            )
+            countedWords = completedWords
+        }
 
         if (mode == "Guide") {
-            val playbackPageIndex = currentPageIndex
-            val plan = guidePlan
-            if (!isPlaying || plan == null || plan.totalWeight <= 0f) return@LaunchedEffect
-            val wordsInPage = plan.totalWords.coerceAtLeast(1)
+            val plan = guidePlan ?: return@LaunchedEffect
             var anchorWeight = ReadingGuide.consumedWeightAt(plan, pageProgress * wordsInPage)
             var anchorElapsed = android.os.SystemClock.elapsedRealtime()
             var lastWpm = latestWpm
-            var finished = anchorWeight >= plan.totalWeight - 0.001f
+            var finished = anchorWeight >= plan.totalWeight
             // `finished` also ends the loop: otherwise the page would freeze at its last word
             // with playback still reported as running.
-            while (isPlaying && currentPageIndex == playbackPageIndex && !finished) {
+            while (stillReadingPage() && !finished) {
                 androidx.compose.runtime.withFrameMillis {
-                    if (currentPageIndex != playbackPageIndex) return@withFrameMillis
+                    if (!stillReadingPage()) return@withFrameMillis
                     val now = android.os.SystemClock.elapsedRealtime()
                     val currentWpm = latestWpm.coerceAtLeast(1)
                     // A WPM change re-anchors on the current position: the speed changes
@@ -493,18 +445,16 @@ fun LineReaderScreen(
                         lastWpm = currentWpm
                     }
                     val consumed = anchorWeight + (now - anchorElapsed) * currentWpm / 60_000f
-                    if (consumed >= plan.totalWeight - 0.001f) finished = true
+                    if (consumed >= plan.totalWeight) finished = true
                     val cursor = ReadingGuide.cursorAt(plan, consumed)
                     if (cursor != null) {
                         guideCursor = cursor
                         pageProgress = ((cursor.wordIndex + cursor.wordFraction) / wordsInPage).coerceIn(0f, 1f)
-                        viewModel.sessionTracker.updateProgress(
-                            (pages.getOrNull(playbackPageIndex)?.startGlobalIndex ?: 0) + (pageProgress * wordsInPage).toInt()
-                        )
+                        recordCompletedWords(cursor.wordIndex + cursor.wordFraction.toInt())
                     }
                 }
             }
-            if (currentPageIndex == playbackPageIndex && isPlaying && finished) {
+            if (stillReadingPage() && finished) {
                 if (playbackPageIndex < pages.lastIndex) {
                     pageProgress = 0f
                     currentPageIndex = playbackPageIndex + 1
@@ -514,23 +464,18 @@ fun LineReaderScreen(
             }
             return@LaunchedEffect
         }
-        if (isPlaying && pages.isNotEmpty()) {
-
-            val playbackPageIndex = currentPageIndex
-            val playbackPage = pages.getOrNull(playbackPageIndex) ?: return@LaunchedEffect
-            val totalWordsInPage = playbackPage.wordCount().coerceAtLeast(1)
-
+        if (stillReadingPage()) {
             var segmentStart = pageProgress
 
             var segmentStartedAt = android.os.SystemClock.elapsedRealtime()
 
             var lastWpm = latestWpm
 
-            while (pageProgress < 1f && isPlaying && currentPageIndex == playbackPageIndex) {
+            while (pageProgress < 1f && stillReadingPage()) {
 
                 androidx.compose.runtime.withFrameMillis {
 
-                    if (currentPageIndex != playbackPageIndex) return@withFrameMillis
+                    if (!stillReadingPage()) return@withFrameMillis
                     val now = android.os.SystemClock.elapsedRealtime()
 
                     val currentWpm = latestWpm.coerceAtLeast(1)
@@ -545,17 +490,17 @@ fun LineReaderScreen(
 
                     }
 
-                    val duration = ((1f - segmentStart) * totalWordsInPage * 60_000.0 / currentWpm).toLong()
+                    val duration = ((1f - segmentStart) * wordsInPage * 60_000.0 / currentWpm).toLong()
 
                     pageProgress = eyeGuideProgress(segmentStart, now - segmentStartedAt, duration, latestMotion)
 
-                    viewModel.sessionTracker.updateProgress(playbackPage.startGlobalIndex + (pageProgress * totalWordsInPage).toInt())
+                    recordCompletedWords(eyeGuideCompletedWords(pageProgress, wordsInPage))
 
                 }
 
             }
 
-            if (currentPageIndex == playbackPageIndex && pageProgress >= 0.99f && isPlaying) {
+            if (stillReadingPage() && pageProgress >= 1f) {
 
                 if (playbackPageIndex < pages.lastIndex) {
 
@@ -575,13 +520,12 @@ fun LineReaderScreen(
 
         coroutineScope.launch {
 
-            val layout = textLayoutResult ?: return@launch
+            val lineWordCounts = pageLineCounts
 
-            val text = currentPage?.paragraphs?.joinToString("\n\n").orEmpty()
-
-            val lineWordCounts = layout.lineWordCounts(text)
-
-            val activeLine = eyeGuideActiveLine(lineWordCounts, pageProgress) ?: 0
+            val activeLine = if (guidePlan != null) {
+                val weight = ReadingGuide.consumedWeightAt(guidePlan, pageProgress * guidePlan.totalWords)
+                ReadingGuide.cursorAt(guidePlan, weight)?.lineIndex ?: 0
+            } else eyeGuideActiveLine(lineWordCounts, pageProgress) ?: 0
 
             if (pageDelta != 0) {
 
@@ -596,7 +540,7 @@ fun LineReaderScreen(
 
                 }
 
-            } else if (lineDelta != 0) {
+            } else if (lineDelta != 0 && lineWordCounts.isNotEmpty()) {
 
                 var targetLine = activeLine + lineDelta
 
@@ -608,7 +552,10 @@ fun LineReaderScreen(
 
                 if (targetLine in lineWordCounts.indices) {
 
-                    pageProgress = eyeGuideProgressAtLineStart(lineWordCounts, targetLine)
+                    val firstFragment = guidePlan?.lines?.getOrNull(targetLine)?.words?.firstOrNull()
+                    pageProgress = if (guidePlan != null && firstFragment != null) {
+                        (firstFragment.tokenIndex + firstFragment.startFraction) / guidePlan.totalWords
+                    } else eyeGuideProgressAtLineStart(lineWordCounts, targetLine)
 
                 } else if (targetLine < 0 && currentPageIndex > 0) {
 
@@ -652,9 +599,7 @@ fun LineReaderScreen(
 
         } else {
 
-            val page = pages[currentPageIndex]
-
-            val fullText = page.paragraphs.joinToString("\n\n")
+            val fullText = pageText
 
             val annotatedString = remember(fullText, bionicLevel) {
 
@@ -703,7 +648,6 @@ fun LineReaderScreen(
 
                                 textLayoutResult = result
 
-                                totalLines = result.lineCount
 
                             }
 
@@ -713,7 +657,7 @@ fun LineReaderScreen(
 
                 Box(modifier = Modifier.matchParentSize()) {
 
-                    textLayoutResult?.let { layoutResult ->
+                    layoutForPage?.let { layoutResult ->
 
                         if (layoutResult.lineCount > 0) {
 
@@ -770,9 +714,7 @@ fun LineReaderScreen(
                                 }
                             } else if (mode == "Line") {
 
-                                val lineWordCounts = layoutResult.lineWordCounts(fullText)
-
-                                val activeLine = eyeGuideActiveLine(lineWordCounts, pageProgress) ?: return@let
+                                val activeLine = eyeGuideActiveLine(pageLineCounts, pageProgress) ?: return@let
 
                                 val top = layoutResult.getLineTop(activeLine)
 
@@ -1218,4 +1160,3 @@ fun LineReaderScreen(
     }
 
 }
-

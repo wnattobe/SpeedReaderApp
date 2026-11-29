@@ -9,6 +9,8 @@ import com.speedreader.app.data.local.BookDao
 import com.speedreader.app.data.parser.EpubParser
 import com.speedreader.app.data.parser.PdfParser
 import com.speedreader.app.data.repository.SettingsRepository
+import com.speedreader.app.domain.rsvp.RsvpChunk
+import com.speedreader.app.domain.rsvp.RsvpExposureListener
 import com.speedreader.app.domain.rsvp.SpeedReadingEngine
 import com.speedreader.app.domain.statistics.ReadingSessionTracker
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -24,8 +26,8 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 import com.speedreader.app.presentation.reader.PaginationEngine
 import com.speedreader.app.presentation.reader.ReaderPage
+import com.speedreader.app.presentation.reader.observeReadingTimeCosts
 import com.speedreader.app.domain.model.ParsedDocument
-import com.speedreader.app.domain.model.ParsedWord
 
 @HiltViewModel
 class RsvpViewModel @Inject constructor(
@@ -34,7 +36,7 @@ class RsvpViewModel @Inject constructor(
     private val epubParser: EpubParser,
     private val bookDao: BookDao,
     val settingsRepository: SettingsRepository,
-    val sessionTracker: ReadingSessionTracker,
+    private val sessionTracker: ReadingSessionTracker,
     private val applicationScope: CoroutineScope,
     savedStateHandle: SavedStateHandle
 ) : ViewModel() {
@@ -57,12 +59,33 @@ class RsvpViewModel @Inject constructor(
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
     private val _document = MutableStateFlow<ParsedDocument?>(null)
-    val document: StateFlow<ParsedDocument?> = _document.asStateFlow()
+    internal val readingTimeCosts = observeReadingTimeCosts(_document.asStateFlow(), settingsRepository, viewModelScope)
 
     private val _dynamicPages = MutableStateFlow<List<ReaderPage>>(emptyList())
     val dynamicPages: StateFlow<List<ReaderPage>> = _dynamicPages.asStateFlow()
 
+    private val sessionOwner = Any()
+
     init {
+        engine.exposureListener = object : RsvpExposureListener {
+            override fun onExposureStarted(document: ParsedDocument, index: Int) {
+                sessionTracker.startOrUpdateSession(
+                    bookUri = bookUriString,
+                    bookTitle = document.title,
+                    documentType = if (document.isPdf) "PDF" else "EPUB",
+                    readingMode = "RSVP",
+                    startWord = index,
+                    owner = sessionOwner
+                )
+            }
+
+            override fun onExposureStopped() = sessionTracker.pause(sessionOwner)
+
+            override fun onChunkCompleted(chunk: RsvpChunk) {
+                sessionTracker.recordExposure(chunk.size, chunk.endExclusiveIndex, sessionOwner)
+            }
+        }
+
         // Observe settings and apply to engine
         combine(
             settingsRepository.rsvpWpmFlow,
@@ -80,6 +103,12 @@ class RsvpViewModel @Inject constructor(
                 _dynamicPages.value = PaginationEngine.paginate(doc, fontSizeSp)
             }
         }.launchIn(viewModelScope)
+    }
+
+    fun finishReadingSession() {
+        engine.pause()
+        sessionTracker.updateProgress(engine.currentWordIndex.value, sessionOwner)
+        sessionTracker.finishSession(owner = sessionOwner)
     }
 
     fun loadDocument(context: Context) {
@@ -146,33 +175,31 @@ class RsvpViewModel @Inject constructor(
     }
     
     fun saveProgress() {
-        if (bookUriString.isEmpty() || _totalWords.value == 0) return
-
-        // Snapshot engine/VM state synchronously: after onCleared() (or mid-teardown)
-        // the engine may be cleared asynchronously and reset its index to 0.
-        val currentIndex = engine.currentWordIndex.value
-        val totalWords = _totalWords.value
-        val isPdf = _isPdf.value
-        val pdfPage = engine.currentPdfPage.value
-        val totalPdfPages = _totalSourcePages.value
+        if (bookUriString.isEmpty()) return
+        // A single published snapshot carries the saved index and its document, even during a plan wait.
+        val display = engine.display.value
+        val doc = display.revision.document ?: return
+        if (doc.totalWords <= 0) return
+        val currentIndex = display.index
+        val pdfPage = doc.getSectionAt(display.chunk?.startIndex ?: currentIndex)?.sourcePage ?: -1
 
         // Write on the app-lifetime scope: viewModelScope is cancelled before
         // onCleared() runs, so launching there can silently drop the write.
         applicationScope.launch {
-            if (isPdf) {
-                if (pdfPage > 0 && totalPdfPages > 0) {
-                    val pdfProgress = ((pdfPage.toFloat() / totalPdfPages) * 100).toInt().coerceIn(1, 100)
-                    bookDao.updatePdfProgress(bookUriString, pdfPage, totalPdfPages, pdfProgress)
+            if (doc.isPdf) {
+                if (pdfPage > 0 && doc.totalSourcePages > 0) {
+                    val pdfProgress = ((pdfPage.toFloat() / doc.totalSourcePages) * 100).toInt().coerceIn(1, 100)
+                    bookDao.updatePdfProgress(bookUriString, pdfPage, doc.totalSourcePages, pdfProgress)
                 }
             } else {
-                val progressPercent = ((currentIndex.toFloat() / totalWords) * 100).toInt().coerceIn(0, 100)
+                val progressPercent = ((currentIndex.toFloat() / doc.totalWords) * 100).toInt().coerceIn(0, 100)
                 bookDao.updateProgress(bookUriString, currentIndex, progressPercent)
             }
         }
     }
 
     override fun onCleared() {
-        engine.pause()
+        finishReadingSession()
         saveProgress()
         engine.clearDocument()
         super.onCleared()

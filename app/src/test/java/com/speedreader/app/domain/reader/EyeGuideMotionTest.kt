@@ -34,6 +34,15 @@ class EyeGuideMotionTest {
         assertEquals(10f / 15f, eyeGuideProgressAtLineStart(lineCounts, 3), 0.0001f)
     }
 
+    @Test fun seekingToALineStartPreservesItsExactWordBoundary() {
+        val lineCounts = listOf(53, 47)
+        val lineStart = eyeGuideProgressAtLineStart(lineCounts, 1)
+
+        assertEquals(1, eyeGuideActiveLine(lineCounts, lineStart))
+        assertEquals(lineStart, eyeGuideWordProgress(lineStart, 100), 0f)
+        assertEquals(0, eyeGuideActiveLine(lineCounts, Math.nextDown(lineStart)))
+    }
+
     @Test fun measuredTextLinesCountWordsAndIgnoreBlankLines() {
         val text = "first line\n\nsecond line"
         val counts = eyeGuideLineWordCounts(text, listOf(0..9, 10..11, 12..text.lastIndex))

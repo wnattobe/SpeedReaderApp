@@ -203,6 +203,28 @@ class ReadingGuideTest {
     // ---- pause / resume / speed change ---------------------------------------------------
 
     @Test
+    fun `a wrapped word keeps fractional progress through both lines`() {
+        val plan = ReadingGuidePlan(listOf(
+            ReadingGuideLine(0f, 20f, 0f, 100f, listOf(
+                word(10f, 90f, 0.75f).copy(tokenIndex = 0, endFraction = 0.25f)
+            )),
+            ReadingGuideLine(20f, 40f, 0f, 100f, emptyList()),
+            ReadingGuideLine(40f, 60f, 0f, 100f, listOf(
+                word(10f, 60f, 2.25f).copy(tokenIndex = 0, startFraction = 0.25f),
+                word(70f, 95f).copy(tokenIndex = 1)
+            ))
+        ))
+
+        assertEquals(2, plan.totalWords)
+        assertEquals(4f, plan.totalWeight, 0.0001f)
+        val continuation = ReadingGuide.cursorAt(plan, ReadingGuide.consumedWeightAt(plan, 0.5f))!!
+        assertEquals(2, continuation.lineIndex)
+        assertEquals(0, continuation.wordIndex)
+        assertEquals(0.5f, continuation.wordFraction, 0.0001f)
+        assertEquals(1, ReadingGuide.cursorAt(plan, 3f)!!.wordIndex)
+    }
+
+    @Test
     fun `converting a word position to weight round trips`() {
         val plan = plan()
         for (wordPosition in listOf(0f, 1f, 2f, 3f, 4f, 5f)) {

@@ -22,6 +22,13 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Connected-test cleanup may uninstall its target. Use a separate package on devices
+            // that already contain a reader library and saved positions.
+            if (project.providers.gradleProperty("isolatedDeviceTests").orNull == "true") {
+                applicationIdSuffix = ".devicecheck"
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

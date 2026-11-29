@@ -41,6 +41,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
 import com.speedreader.app.domain.model.PdfPageGeometry
 import com.speedreader.app.domain.reader.EyeGuideMotion
+import com.speedreader.app.domain.reader.eyeGuideCompletedWords
 import com.speedreader.app.domain.reader.eyeGuideProgress
 import com.speedreader.app.domain.reader.EyeGuidePoint
 import com.speedreader.app.domain.reader.eyeGuideRowDurationMs
@@ -170,7 +171,8 @@ fun PdfOriginalPageScreen(
     LaunchedEffect(isPlaying, pagerState.currentPage) {
         val geometry = currentPageGeometry
         if (isPlaying && geometry != null) {
-            val totalWordsInPage = geometry.lines.sumOf { it.words.size }.coerceAtLeast(1)
+            val totalWordsInPage = geometry.lines.sumOf { it.words.size }
+            var countedWords = eyeGuideCompletedWords(pageProgress, totalWordsInPage)
             var lastWpm = wpm
             var segmentStart = pageProgress
             var segmentStartedAt = android.os.SystemClock.elapsedRealtime()
@@ -182,10 +184,14 @@ fun PdfOriginalPageScreen(
                         segmentStartedAt = now
                         lastWpm = wpm
                     }
-                    val durationMs = ((1f - segmentStart) * totalWordsInPage * 60_000.0 / wpm.coerceAtLeast(1)).toLong()
+                    val durationMs = ((1f - segmentStart) * totalWordsInPage.coerceAtLeast(1) * 60_000.0 / wpm.coerceAtLeast(1)).toLong()
                     val progress = eyeGuideProgress(segmentStart, now - segmentStartedAt, durationMs, EyeGuideMotion.SMOOTH)
                     pageProgress = progress
-                    viewModel.sessionTracker.updateProgress(documentWordOffset + (pageProgress * totalWordsInPage).toInt())
+                    val completedWords = eyeGuideCompletedWords(progress, totalWordsInPage)
+                    if (completedWords > countedWords) {
+                        viewModel.sessionTracker.recordReadingProgress(documentWordOffset + countedWords, documentWordOffset + completedWords)
+                        countedWords = completedWords
+                    }
                 }
             }
             if (pageProgress >= 0.99f && isPlaying) {

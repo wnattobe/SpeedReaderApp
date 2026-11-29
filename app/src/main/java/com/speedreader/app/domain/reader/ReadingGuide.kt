@@ -3,16 +3,20 @@ package com.speedreader.app.domain.reader
 import com.speedreader.app.domain.rsvp.SmartPauseCalculator
 
 /**
- * One word placed on a measured text line, in real text coordinates (px).
+ * The part of a word placed on a measured text line, in real text coordinates (px).
  *
  * [weight] is the relative time this word needs: 1.0 is a plain baseline word and punctuation /
  * long words raise it, using exactly the same coefficients the RSVP engine uses for smart pauses,
- * so the guide and the word player agree on how long a word "takes".
+ * so the guide and the word player agree on how long a word "takes". A wrapped word's fragments
+ * share [tokenIndex] and divide its weight over [startFraction] through [endFraction].
  */
 data class ReadingGuideWord(
     val leftPx: Float,
     val rightPx: Float,
-    val weight: Float
+    val weight: Float,
+    val tokenIndex: Int = -1,
+    val startFraction: Float = 0f,
+    val endFraction: Float = 1f
 )
 
 /**
@@ -30,13 +34,90 @@ data class ReadingGuideLine(
     val words: List<ReadingGuideWord>
 ) {
     val wordCount: Int get() = words.size
-    val weight: Float get() = words.sumOf { it.weight.toDouble() }.toFloat()
+    val weight: Float = words.sumOf { it.weight.toDouble() }.toFloat()
 }
 
 /** Geometry of a whole page, in the coordinate space of its `TextLayoutResult`. */
 data class ReadingGuidePlan(val lines: List<ReadingGuideLine>) {
-    val totalWeight: Float get() = lines.sumOf { it.weight.toDouble() }.toFloat()
-    val totalWords: Int get() = lines.sumOf { it.words.size }
+    private data class Fragment(
+        val lineIndex: Int,
+        val tokenIndex: Int,
+        val word: ReadingGuideWord,
+        val startWeight: Float,
+        val endWeight: Float
+    )
+
+    private val lineStartWeights = FloatArray(lines.size)
+    private val previousWeightedLines = IntArray(lines.size)
+    private val fragments = buildList {
+        var accumulated = 0.0
+        var previousLine = -1
+        var tokenIndex = -1
+        for ((lineIndex, line) in lines.withIndex()) {
+            lineStartWeights[lineIndex] = accumulated.toFloat()
+            previousWeightedLines[lineIndex] = previousLine
+            if (line.weight > 0f) previousLine = lineIndex
+            for (word in line.words) {
+                tokenIndex = if (word.tokenIndex >= 0) word.tokenIndex else tokenIndex + 1
+                val startWeight = accumulated.toFloat()
+                accumulated += word.weight
+                add(Fragment(lineIndex, tokenIndex, word, startWeight, accumulated.toFloat()))
+            }
+        }
+    }
+
+    val totalWeight: Float = fragments.lastOrNull()?.endWeight ?: 0f
+    val totalWords: Int = (fragments.lastOrNull()?.tokenIndex ?: -1) + 1
+
+    internal fun consumedWeightAt(wordPosition: Float): Float {
+        val target = wordPosition.coerceIn(0f, totalWords.toFloat())
+        if (target >= totalWords) return totalWeight
+        val fragment = fragmentAfter(target) { it.tokenIndex + it.word.endFraction }
+        val word = fragment.word
+        val portion = (target - fragment.tokenIndex - word.startFraction) / (word.endFraction - word.startFraction)
+        return fragment.startWeight + (fragment.endWeight - fragment.startWeight) * portion.coerceIn(0f, 1f)
+    }
+
+    internal fun cursorAt(consumedWeight: Float): ReadingGuideCursor? {
+        if (totalWeight <= 0f) return null
+        val consumed = consumedWeight.coerceIn(0f, totalWeight)
+        val fragment = fragmentAfter(consumed) { it.endWeight }
+        val word = fragment.word
+        val fragmentWeight = fragment.endWeight - fragment.startWeight
+        val fraction = when {
+            consumed >= totalWeight -> 1f
+            fragmentWeight <= 0f -> 0f
+            else -> ((consumed - fragment.startWeight) / fragmentWeight).coerceIn(0f, 1f)
+        }
+        val line = lines[fragment.lineIndex]
+        val lineFraction = if (consumed >= totalWeight) 1f
+            else ((consumed - lineStartWeights[fragment.lineIndex]) / line.weight).coerceIn(0f, 1f)
+        val previous = lines.getOrNull(previousWeightedLines[fragment.lineIndex])
+        val y = if (previous != null && lineFraction < ReadingGuide.TRANSITION_FRACTION) {
+            previous.bottomPx + (line.bottomPx - previous.bottomPx) * (lineFraction / ReadingGuide.TRANSITION_FRACTION)
+        } else line.bottomPx
+        return ReadingGuideCursor(
+            lineIndex = fragment.lineIndex,
+            wordIndex = fragment.tokenIndex,
+            xPx = word.leftPx + (word.rightPx - word.leftPx) * fraction,
+            yPx = y,
+            lineFraction = lineFraction,
+            wordFraction = word.startFraction + (word.endFraction - word.startFraction) * fraction,
+            consumedWeight = consumed,
+            alpha = ReadingGuide.transitionAlpha(lineFraction)
+        )
+    }
+
+    /** Find the first segment that still has time/text left after [target]. */
+    private inline fun fragmentAfter(target: Float, end: (Fragment) -> Float): Fragment {
+        var low = 0
+        var high = fragments.lastIndex
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (end(fragments[mid]) <= target) low = mid + 1 else high = mid
+        }
+        return fragments[low]
+    }
 }
 
 /**
@@ -104,90 +185,13 @@ object ReadingGuide {
      * Used both to re-anchor after pause/WPM change/seek and to convert the word based
      * `pageProgress` into guide time.
      */
-    fun consumedWeightAt(plan: ReadingGuidePlan, wordPosition: Float): Float {
-        if (plan.totalWords <= 0) return 0f
-        val target = wordPosition.coerceIn(0f, plan.totalWords.toFloat())
-        var weightBase = 0f
-        var wordBase = 0
-        for (line in plan.lines) {
-            if (line.words.isEmpty()) continue
-            if (target >= wordBase + line.words.size) {
-                weightBase += line.weight
-                wordBase += line.words.size
-                continue
-            }
-            var acc = weightBase
-            for ((index, word) in line.words.withIndex()) {
-                if (target >= (wordBase + index + 1).toFloat()) {
-                    acc += word.weight
-                    continue
-                }
-                val fraction = (target - (wordBase + index)).coerceIn(0f, 1f)
-                return acc + word.weight * fraction
-            }
-        }
-        return plan.totalWeight
-    }
+    fun consumedWeightAt(plan: ReadingGuidePlan, wordPosition: Float): Float = plan.consumedWeightAt(wordPosition)
 
     /**
      * Resolves the guide position for [consumedWeight] (in baseline words).
      * Returns `null` for an empty plan so callers can simply skip drawing.
      */
-    fun cursorAt(plan: ReadingGuidePlan, consumedWeight: Float): ReadingGuideCursor? {
-        if (plan.lines.isEmpty()) return null
-        val total = plan.totalWeight
-        if (total <= 0f) return null
-        val consumed = consumedWeight.coerceIn(0f, total)
-        val lastWeightedIndex = plan.lines.indexOfLast { it.weight > 0f }
-        if (lastWeightedIndex < 0) return null
-
-        var remaining = consumed
-        var wordBase = 0
-        for ((lineIndex, line) in plan.lines.withIndex()) {
-            val lineWeight = line.weight
-            if (lineWeight <= 0f) continue
-            val isLastWeighted = lineIndex == lastWeightedIndex
-            if (!isLastWeighted && remaining >= lineWeight) {
-                remaining -= lineWeight
-                wordBase += line.words.size
-                continue
-            }
-            var acc = 0f
-            for ((index, word) in line.words.withIndex()) {
-                val isLastWord = index == line.words.lastIndex
-                // Consume whole words while the remaining budget covers them; the fraction
-                // therefore always stays inside the word the guide is currently crossing.
-                if (!isLastWord && remaining >= acc + word.weight) {
-                    acc += word.weight
-                    continue
-                }
-                val fraction = if (word.weight <= 0f) 0f else ((remaining - acc) / word.weight).coerceIn(0f, 1f)
-                val x = word.leftPx + (word.rightPx - word.leftPx) * fraction
-                val lineFraction = (remaining / lineWeight).coerceIn(0f, 1f)
-                return ReadingGuideCursor(
-                    lineIndex = lineIndex,
-                    wordIndex = wordBase + index,
-                    xPx = x,
-                    yPx = guideY(plan, lineIndex, lineFraction),
-                    lineFraction = lineFraction,
-                    wordFraction = fraction,
-                    consumedWeight = consumed,
-                    alpha = transitionAlpha(lineFraction)
-                )
-            }
-        }
-        return null
-    }
-
-    private fun guideY(plan: ReadingGuidePlan, lineIndex: Int, lineFraction: Float): Float {
-        val line = plan.lines.getOrNull(lineIndex) ?: return 0f
-        if (lineFraction >= TRANSITION_FRACTION) return line.bottomPx
-        val previous = (lineIndex - 1 downTo 0).firstNotNullOfOrNull { index ->
-            plan.lines.getOrNull(index)?.takeIf { it.weight > 0f }
-        } ?: return line.bottomPx
-        val t = (lineFraction / TRANSITION_FRACTION).coerceIn(0f, 1f)
-        return previous.bottomPx + (line.bottomPx - previous.bottomPx) * t
-    }
+    fun cursorAt(plan: ReadingGuidePlan, consumedWeight: Float): ReadingGuideCursor? = plan.cursorAt(consumedWeight)
 
     /** Soft fade at line boundaries; 1.0 everywhere in the middle of a line. */
     fun transitionAlpha(lineFraction: Float): Float {

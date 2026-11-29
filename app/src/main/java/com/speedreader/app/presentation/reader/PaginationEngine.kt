@@ -18,6 +18,15 @@ data class ReaderPage(
     }
 }
 
+/** Restore a saved source page when available, otherwise the page containing the word position. */
+internal fun List<ReaderPage>.pageIndexForPosition(globalIndex: Int, pdfPage: Int = -1): Int {
+    if (pdfPage > 0) {
+        val index = indexOfLast { it.sourcePdfPage in 1..pdfPage }
+        if (index >= 0) return index
+    }
+    return indexOfLast { it.startGlobalIndex <= globalIndex }.coerceAtLeast(0)
+}
+
 object PaginationEngine {
 
     /**

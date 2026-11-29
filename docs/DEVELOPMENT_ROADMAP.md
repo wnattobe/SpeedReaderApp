@@ -164,3 +164,15 @@ Bu özellikleri geliştirmeye başlamadan önce rota, ilerleme ve analitik düze
 3. **RSVP PDF ilerlemesi:** PDF ve EPUB yazım yollarını ayır, aynı alanı iki metrikle iki kez güncellemeyi kaldır ve test et.
 
 Bu üç görev tamamlanmadan geniş çaplı refactor veya yeni bağımlılık ekleme.
+
+## Known Issues / Technical Debt (Short-Term)
+
+- **Kısaltmalar ve noktalama:** Öbekleyici ile `SmartPauseCalculator` `örn.`, `av.` ve `3.14.` gibi belirteçleri farklı yorumlayabiliyor. `ParsedDocument` ile birlikte taşınan ortak, değişmez bir sınır analizi modeli oluşturun; öbekleme, cümle atlama ve akıllı duraklar aynı analizi kullansın.
+- **Zamanlama politikası:** `SpeedReadingEngine`, `ReadingTimeEstimator` ve `ReadingGuide` için ortak bir zamanlama politikası tanımlayın; aynı ayarlarda kelime ve paragraf beklemelerini tutarlı hesaplayın.
+- **PDF metin akışı:** `PdfTextReflow.buildParagraphs()` içindeki satır sonu tirelerini birleştirme uç durumlarını ve tek sayfa ile tüm kitap çıkarımı arasındaki farkları test belgeleriyle inceleyin.
+
+## Future Enhancements (Mid/Long-Term)
+
+- **İfade odaklı Akıllı Grup:** Dinamik programlamayla aday öbekleri puanlayın; `12 km` ve `bir kitap` gibi bağlı ögeleri birlikte tutun, yan cümle sınırlarını gözetin.
+- **Bağlama duyarlı bekleme:** Sayısal yoğunluk ve bilinmeyen terimler için gösterim süresini uyarlayın; cümle ve paragraf beklemeleri çakıştığında süreyi birlikte kalibre edin.
+- **Oturuma göre kişiselleştirilmiş hız:** Hız uyarlamasını güvenilir tamamlanmış gösterim ölçümleri ve anlama sinyalleri üzerine kurun.

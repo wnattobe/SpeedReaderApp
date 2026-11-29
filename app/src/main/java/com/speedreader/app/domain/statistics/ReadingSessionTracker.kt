@@ -3,56 +3,71 @@ package com.speedreader.app.domain.statistics
 import com.speedreader.app.data.local.ReadingSessionDao
 import com.speedreader.app.data.local.ReadingSessionEntity
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlin.math.abs
 
 @Singleton
 class ReadingSessionTracker @Inject constructor(
-    private val readingSessionDao: ReadingSessionDao
+    private val readingSessionDao: ReadingSessionDao,
+    private val applicationScope: CoroutineScope
 ) {
+    private var elapsedTimeMs: () -> Long = { System.nanoTime() / 1_000_000L }
+
+    internal constructor(
+        readingSessionDao: ReadingSessionDao,
+        applicationScope: CoroutineScope,
+        elapsedTimeMs: () -> Long
+    ) : this(readingSessionDao, applicationScope) {
+        this.elapsedTimeMs = elapsedTimeMs
+    }
+
     private var isSessionActive = false
     private var sessionStartTime = 0L
-    private var lastResumeTime = 0L
+    private var lastResumeTime: Long? = null
     private var totalActiveDurationMs = 0L
     
     private var currentBookUri = ""
     private var currentBookTitle = ""
     private var currentDocumentType = ""
     private var currentReadingMode = ""
+    // Navigation can dispose the outgoing composition after another reader has started.
+    private var currentOwner: Any? = null
     
     private var startWordIndex = 0
     private var currentWordIndex = 0
+    private var completedWords = 0
 
+    @Synchronized
     fun startOrUpdateSession(
         bookUri: String,
         bookTitle: String,
         documentType: String,
         readingMode: String,
-        startWord: Int
+        startWord: Int,
+        owner: Any? = null
     ) {
-        // If mode or book changes, finish previous
-        if (isSessionActive && (currentBookUri != bookUri || currentReadingMode != readingMode)) {
-            finishSession(false)
+        if (isSessionActive && (currentOwner !== owner || currentBookUri != bookUri || currentReadingMode != readingMode)) {
+            finishSession(owner = currentOwner)
         }
         
         if (!isSessionActive) {
             isSessionActive = true
             sessionStartTime = System.currentTimeMillis()
-            lastResumeTime = sessionStartTime
+            lastResumeTime = elapsedTimeMs()
             totalActiveDurationMs = 0L
+            completedWords = 0
             
             currentBookUri = bookUri
             currentBookTitle = bookTitle
             currentDocumentType = documentType
             currentReadingMode = readingMode
+            currentOwner = owner
             startWordIndex = startWord
             currentWordIndex = startWord
-        } else if (lastResumeTime == 0L) {
+        } else if (lastResumeTime == null) {
             // It was active but paused, so we resume
-            resume()
+            resume(owner)
         }
         if (isSessionActive) {
             currentBookTitle = bookTitle
@@ -60,47 +75,68 @@ class ReadingSessionTracker @Inject constructor(
         }
     }
 
-    fun updateProgress(currentWord: Int) {
-        if (isSessionActive) {
+    /** Updates position metadata without recording an exposure. */
+    @Synchronized
+    fun updateProgress(currentWord: Int, owner: Any? = null) {
+        if (isSessionActive && currentOwner === owner) {
             currentWordIndex = currentWord
         }
     }
 
-    fun pause() {
-        if (isSessionActive && lastResumeTime > 0) {
-            totalActiveDurationMs += (System.currentTimeMillis() - lastResumeTime)
-            lastResumeTime = 0L
-        }
+    @Synchronized
+    fun recordExposure(wordCount: Int, endWordIndex: Int, owner: Any? = null) {
+        if (!isSessionActive || currentOwner !== owner || lastResumeTime == null || wordCount <= 0) return
+        completedWords += wordCount
+        currentWordIndex = endWordIndex
     }
 
-    fun resume() {
+    /** Both indices belong to the same uninterrupted span of paced reading. */
+    fun recordReadingProgress(fromWordIndex: Int, toWordIndex: Int, owner: Any? = null) {
+        recordExposure(toWordIndex - fromWordIndex, toWordIndex, owner)
+    }
+
+    @Synchronized
+    fun pause(owner: Any? = null) {
+        if (currentOwner !== owner) return
+        val resumedAt = lastResumeTime ?: return
+        totalActiveDurationMs += elapsedTimeMs() - resumedAt
+        lastResumeTime = null
+    }
+
+    @Synchronized
+    fun resume(owner: Any? = null) {
+        if (currentOwner !== owner) return
         if (!isSessionActive && currentBookUri.isNotEmpty()) {
             // Start a new session from this point because the old one was aborted
             isSessionActive = true
             sessionStartTime = System.currentTimeMillis()
-            lastResumeTime = sessionStartTime
+            lastResumeTime = elapsedTimeMs()
             totalActiveDurationMs = 0L
+            completedWords = 0
             startWordIndex = currentWordIndex
-        } else if (isSessionActive && lastResumeTime == 0L) {
-            lastResumeTime = System.currentTimeMillis()
+        } else if (isSessionActive && lastResumeTime == null) {
+            lastResumeTime = elapsedTimeMs()
         }
     }
     
+    @Synchronized
     fun abortCurrentSession() {
         if (isSessionActive) {
             isSessionActive = false
             totalActiveDurationMs = 0L
-            lastResumeTime = 0L
+            lastResumeTime = null
+            completedWords = 0
             // We keep currentBookUri, etc. so resume() can start a new session seamlessly if the user continues reading
         }
     }
 
-    fun finishSession(completed: Boolean = false) {
-        if (!isSessionActive) return
+    @Synchronized
+    fun finishSession(completed: Boolean = false, owner: Any? = null) {
+        if (!isSessionActive || currentOwner !== owner) return
         
-        pause() // Ensure last active duration is added
+        pause(owner)
         
-        val wordsRead = abs(currentWordIndex - startWordIndex)
+        val wordsRead = completedWords
         
         // Filter out short/meaningless sessions
         // Rule: save if activeDurationMs >= 10 seconds OR wordsRead >= 15
@@ -125,7 +161,7 @@ class ReadingSessionTracker @Inject constructor(
                 completed = completed
             )
             
-            CoroutineScope(Dispatchers.IO).launch {
+            applicationScope.launch {
                 runCatching { readingSessionDao.insertSession(session) }
                     .onFailure { android.util.Log.e("ReadingSessionTracker", "Reading session could not be saved", it) }
             }
@@ -133,6 +169,7 @@ class ReadingSessionTracker @Inject constructor(
         
         isSessionActive = false
         totalActiveDurationMs = 0L
-        lastResumeTime = 0L
+        lastResumeTime = null
+        completedWords = 0
     }
 }

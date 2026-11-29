@@ -23,6 +23,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
@@ -47,7 +49,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.activity.ComponentActivity
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -59,14 +60,19 @@ import com.speedreader.app.domain.rsvp.RsvpAccentColors
 import com.speedreader.app.domain.rsvp.RsvpAnchor
 import com.speedreader.app.domain.rsvp.RsvpChunk
 import com.speedreader.app.domain.rsvp.RsvpChunkManager
+import com.speedreader.app.domain.rsvp.RsvpDisplay
+import com.speedreader.app.domain.rsvp.RsvpDisplayState
 import com.speedreader.app.domain.rsvp.RsvpFocalGlyph
 import com.speedreader.app.domain.rsvp.RsvpGroupMeasurement
 import com.speedreader.app.domain.rsvp.RsvpPageRange
 import com.speedreader.app.domain.rsvp.RsvpPageTypographyPlan
 import com.speedreader.app.domain.rsvp.RsvpTypographyCalculator
+import com.speedreader.app.domain.text.graphemeRanges
+import com.speedreader.app.domain.text.isWhitespaceAt
 import com.speedreader.app.presentation.utils.BionicLevel
 import com.speedreader.app.presentation.utils.BionicTextBuilder
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -83,43 +89,35 @@ fun RsvpScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val orpCalculator = remember { ORPCalculator() }
-    val textMeasurer = rememberTextMeasurer(cacheSize = 64)
-    val planTextMeasurer = rememberTextMeasurer(cacheSize = 64)
+    // Plan effects can overlap briefly on cancellation. Their per-group measurements are cached locally.
+    val planTextMeasurer = rememberTextMeasurer(cacheSize = 0)
     val density = LocalDensity.current
+    val engine = viewModel.engine
 
     LaunchedEffect(Unit) {
         viewModel.loadDocument(context)
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            viewModel.engine.pause()
-            viewModel.saveProgress()
-        }
-    }
-
     val isLoading by viewModel.isLoading.collectAsState()
-    val isPlaying by viewModel.engine.isPlaying.collectAsState()
-    val currentWord by viewModel.engine.currentWord.collectAsState()
-    val currentChunk by viewModel.engine.currentChunk.collectAsState()
-    val waitingForPlan by viewModel.engine.waitingForPlan.collectAsState()
-    val planFallbackNotice by viewModel.engine.planFallbackNotice.collectAsState()
+    val isPlaying by engine.isPlaying.collectAsState()
+    val display by engine.display.collectAsState()
+    val planFallbackNotice by engine.planFallbackNotice.collectAsState()
 
     LaunchedEffect(planFallbackNotice) {
         if (planFallbackNotice) {
             delay(4000)
-            viewModel.engine.consumePlanFallbackNotice()
+            engine.consumePlanFallbackNotice()
         }
     }
-    val currentIndex by viewModel.engine.currentWordIndex.collectAsState()
-    val currentPdfPage by viewModel.engine.currentPdfPage.collectAsState()
-    val currentSectionTitle by viewModel.engine.currentSectionTitle.collectAsState()
+    val currentIndex = display.index
+    val currentPdfPage by engine.currentPdfPage.collectAsState()
+    val currentSectionTitle by engine.currentSectionTitle.collectAsState()
 
     val totalWords by viewModel.totalWords.collectAsState()
     val isPdf by viewModel.isPdf.collectAsState()
     val totalSourcePages by viewModel.totalSourcePages.collectAsState()
     val errorMessage by viewModel.errorMessage.collectAsState()
-    val document by viewModel.document.collectAsState()
+    val document = display.revision.document
 
     val dynamicPages by viewModel.dynamicPages.collectAsState()
 
@@ -151,59 +149,39 @@ fun RsvpScreen(
     var controlsHeightPx by remember { mutableIntStateOf(0) }
     val topBarHeight = with(density) { topBarHeightPx.toDp() }
     val controlsHeight = with(density) { controlsHeightPx.toDp() }
-    var autoFitFontSize by remember { mutableFloatStateOf(RsvpTypographyCalculator.MIN_READABLE_FONT_SIZE_SP) }
+    var lastAutoFitSize by remember(display.revision.documentGeneration) {
+        mutableFloatStateOf(RsvpTypographyCalculator.MIN_READABLE_FONT_SIZE_SP)
+    }
+    val autoFitFontSize = display.fontSizeSp ?: lastAutoFitSize
+    LaunchedEffect(display.fontSizeSp) {
+        display.fontSizeSp?.let { lastAutoFitSize = it }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, engine) {
+        engine.attachRenderer()
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
-                viewModel.sessionTracker.pause()
-                // Pause the engine when leaving the app or turning the screen off so
-                // unseen words do not silently advance. Configuration changes (rotation)
-                // are exempt: the engine lives in the ViewModel and can keep playing.
-                val activity = lifecycleOwner as? ComponentActivity
-                if (activity == null || !activity.isChangingConfigurations) {
-                    viewModel.engine.pause()
-                }
-            } else if (event == Lifecycle.Event.ON_RESUME && isPlaying) {
-                viewModel.sessionTracker.resume()
+                engine.pause()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
 
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            viewModel.sessionTracker.finishSession()
+            engine.detachRenderer()
+            viewModel.finishReadingSession()
+            viewModel.saveProgress()
         }
     }
 
     LaunchedEffect(isPlaying) {
         if (isPlaying) {
-            val bookUri = viewModel.bookUriString
-            val bookTitle = document?.title ?: "Bilinmeyen Kitap"
-            val docType = if (isPdf) "PDF" else "EPUB"
-
-            viewModel.sessionTracker.startOrUpdateSession(
-                bookUri = bookUri,
-                bookTitle = bookTitle,
-                documentType = docType,
-                readingMode = "RSVP",
-                startWord = currentIndex
-            )
-            viewModel.sessionTracker.resume()
-
             delay(3000)
             controlsVisible = false
         } else {
-            viewModel.sessionTracker.pause()
             controlsVisible = true
-        }
-    }
-
-    LaunchedEffect(currentIndex) {
-        if (isPlaying) {
-            viewModel.sessionTracker.updateProgress(currentIndex)
         }
     }
 
@@ -242,16 +220,9 @@ fun RsvpScreen(
     }
 
     val progress = if (totalWords > 0) currentIndex.toFloat() / totalWords else 0f
-    val smartPauseLevel by viewModel.settingsRepository.rsvpSmartPauseLevelFlow.collectAsState(initial = "Normal")
-    val longWordDelay by viewModel.settingsRepository.rsvpLongWordDelayFlow.collectAsState(initial = true)
-    val paragraphDelay by viewModel.settingsRepository.rsvpParagraphDelayFlow.collectAsState(initial = "Normal")
-
-    // Throttled / lazy reading estimate computation (never blocks frame rendering during high-speed playback)
-    val bucket = if (controlsVisible) currentIndex / 50 else -1
-    val readingEstimate = remember(document, bucket, controlsVisible, wpm, smartPauseLevel, longWordDelay, paragraphDelay) {
-        if (controlsVisible && document != null) {
-            ReadingTimeEstimator().estimate(document!!, currentIndex, wpm, smartPauseLevel, longWordDelay, paragraphDelay)
-        } else null
+    val readingTimeCosts by viewModel.readingTimeCosts.collectAsState()
+    val readingEstimate = remember(readingTimeCosts, document, currentIndex, controlsVisible, wpm) {
+        if (controlsVisible) readingTimeCosts?.takeIf { it.document === document }?.estimate(currentIndex, wpm) else null
     }
 
     BoxWithConstraints(
@@ -341,52 +312,36 @@ fun RsvpScreen(
                         document, dynamicPages, isPdf, chunkMode, alignmentMode,
                         fontFamilyName, boxWidthPx, boxHeightPx, density.density, density.fontScale,
                         bionicLevel, rsvpFontSizeMode
-                    ) { mutableStateMapOf<Int, RsvpPageTypographyPlan>() }
-                    val currentPageRange = pageRanges.firstOrNull {
-                        currentIndex >= it.startIndex && currentIndex < it.endExclusiveIndex
-                    } ?: pageRanges.lastOrNull { it.startIndex <= currentIndex }
+                    ) { mutableMapOf<RsvpPageRange, RsvpPageTypographyPlan>() }
+                    val planTargetIndex = display.waitingForIndex ?: currentIndex
+                    val currentPageRange = pageRanges.lastOrNull { it.startIndex <= planTargetIndex }
+                        ?: pageRanges.firstOrNull()
+                    val nextPageRange = currentPageRange?.let { page ->
+                        pageRanges.firstOrNull { it.startIndex > page.startIndex }
+                    }
+                    val revision = display.revision
 
                     LaunchedEffect(
-                        document, pageRanges, currentPageRange, chunkMode, alignmentMode,
-                        fontFamilyName, boxWidthPx, boxHeightPx, density.density, density.fontScale,
-                        bionicLevel, rsvpFontSizeMode
+                        revision, pageRanges, currentPageRange, nextPageRange, chunkMode, alignmentMode,
+                        baseStyle, boxWidthPx, boxHeightPx, density, bionicLevel, rsvpFontSizeMode
                     ) {
-                        if (rsvpFontSizeMode != "Otomatik Sığdır") {
-                            viewModel.engine.setPagePlanRequirement(false, emptyList())
-                            viewModel.engine.setTypographyPlans(emptyList())
+                        val autoFit = rsvpFontSizeMode == "Otomatik Sığdır"
+                        engine.setPagePlanRequirement(revision, autoFit, pageRanges)
+                        if (!autoFit) {
+                            engine.setTypographyPlans(revision, emptyList())
                             return@LaunchedEffect
                         }
-                        // Playback holds at a page boundary until the page's plan exists, so the
-                        // reader never advances through text that cannot be laid out yet.
-                        viewModel.engine.setPagePlanRequirement(true, pageRanges)
-                        viewModel.engine.setTypographyPlans(pagePlans.values.toList())
-                        if (document == null || currentPageRange == null || boxWidthPx <= 0f || boxHeightPx <= 0f) {
-                            return@LaunchedEffect
-                        }
+                        val doc = revision.document ?: return@LaunchedEffect
+                        val rangesToPlan = listOfNotNull(currentPageRange, nextPageRange)
+                        pagePlans.keys.retainAll(rangesToPlan.toSet())
+                        if (!engine.setTypographyPlans(revision, pagePlans.values.toList())) return@LaunchedEffect
+                        if (boxWidthPx <= 0f || boxHeightPx <= 0f) return@LaunchedEffect
+
                         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                            val doc = document ?: return@repeatOnLifecycle
-                            val revision = listOf(
-                                doc, chunkMode, alignmentMode, fontFamilyName, boxWidthPx,
-                                boxHeightPx, density.density, density.fontScale, bionicLevel
-                            )
-                            val rangesToPlan = listOfNotNull(
-                                currentPageRange,
-                                pageRanges.firstOrNull { it.startIndex == currentPageRange.endExclusiveIndex }
-                            )
-                            val retainedStarts = rangesToPlan.map { it.startIndex }.toSet()
-                            pagePlans.keys.toList().filterNot { it in retainedStarts }.forEach(pagePlans::remove)
-                            viewModel.engine.setTypographyPlans(pagePlans.values.toList())
                             for (range in rangesToPlan) {
-                                val existingPlan = pagePlans[range.startIndex]
-                                if (existingPlan != null) {
-                                    viewModel.engine.setTypographyPlans(pagePlans.values.toList())
-                                    continue
-                                }
+                                if (range in pagePlans) continue
                                 val plan = withContext(Dispatchers.Default) {
-                                    // A planning failure must not crash the reader and must never be
-                                    // replaced by an unplanned fallback layout: playback keeps the
-                                    // explicit waiting state until a plan can be produced.
-                                    runCatching {
+                                    try {
                                         measureRsvpPagePlan(
                                             document = doc,
                                             pageRange = range,
@@ -409,163 +364,39 @@ fun RsvpScreen(
                                                 }
                                             )
                                         )
-                                    }.onFailure {
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
                                         android.util.Log.e(
                                             "RsvpScreen",
                                             "RSVP sayfa tipografisi hazırlanamadı (page ${range.startIndex})",
-                                            it
+                                            e
                                         )
-                                    }.getOrNull()
+                                        null
+                                    }
                                 }
                                 currentCoroutineContext().ensureActive()
-                                if (plan != null && revision == listOf(
-                                        document, chunkMode, alignmentMode, fontFamilyName, boxWidthPx,
-                                        boxHeightPx, density.density, density.fontScale, bionicLevel
-                                    )) {
-                                    pagePlans[range.startIndex] = plan
-                                    viewModel.engine.setTypographyPlans(pagePlans.values.toList())
+                                if (plan != null) {
+                                    if (!engine.setTypographyPlans(revision, pagePlans.values.toList() + plan)) {
+                                        return@repeatOnLifecycle
+                                    }
+                                    pagePlans[range] = plan
                                 }
-                                yield()
                             }
                         }
                     }
-                    val currentPagePlan = currentPageRange?.let { pagePlans[it.startIndex] }
-                    LaunchedEffect(currentPagePlan) {
-                        currentPagePlan?.let { autoFitFontSize = it.fontSizeSp }
-                    }
-                    val displayedFontSizeSp = if (rsvpFontSizeMode == "Otomatik Sığdır") {
-                        currentPagePlan?.fontSizeSp ?: autoFitFontSize
-                    } else rsvpFontSizeSp
-
-                    val chunkWords = remember(currentChunk, currentWord) {
-                        val words = currentChunk?.words
-                        if (!words.isNullOrEmpty()) words
-                        else {
-                            val fallback = currentWord?.text?.trim().orEmpty()
-                            if (fallback.isNotEmpty()) fallback.split(Regex("\\s+")) else emptyList()
-                        }
-                    }
-
-                    if (chunkWords.isNotEmpty() &&
-                        (rsvpFontSizeMode != "Otomatik Sığdır" || currentPagePlan != null)
-                    ) {
-                        val baseAnchor = remember(chunkWords, chunkMode) {
-                            RsvpChunkManager.determineAnchor(chunkWords, chunkMode, orpCalculator)
-                        }
-                        val layoutFontSizeSp = displayedFontSizeSp
-                        val sizingText = remember(chunkWords, baseAnchor, bionicLevel) {
-                            buildRsvpAnnotatedString(chunkWords, baseAnchor, bionicLevel)
-                        }
-                        val anchor = remember(sizingText, baseAnchor, alignmentMode, layoutFontSizeSp, baseStyle) {
-                            val measured = textMeasurer.measure(
-                                text = sizingText,
-                                style = baseStyle.copy(fontSize = layoutFontSizeSp.sp),
-                                softWrap = false,
-                                maxLines = 1,
-                                constraints = Constraints()
-                            )
-                            if (alignmentMode == "Öbek merkezi") measured.nearestVisibleGlyphToCenter(sizingText.text) else baseAnchor
-                        }
-
-                        val annotatedText = remember(chunkWords, anchor, bionicLevel, rsvpLetterColor) {
-                            buildRsvpAnnotatedString(
-                                words = chunkWords,
-                                anchor = anchor,
-                                bionicLevel = bionicLevel,
-                                defaultColor = Color.White,
-                                orpColor = rsvpLetterColor
-                            )
-                        }
-
-                        // One size per session in Auto Fit; manual mode preserves the saved size.
-                        val synchronousLayout = remember(annotatedText, layoutFontSizeSp, density, baseStyle) {
-                            textMeasurer.measure(
-                                text = annotatedText,
-                                style = baseStyle.copy(fontSize = layoutFontSizeSp.sp),
-                                softWrap = false,
-                                maxLines = 1,
-                                overflow = TextOverflow.Clip,
-                                constraints = Constraints()
-                            )
-                        }
-
-                        val currentGroupOverflows = RsvpTypographyCalculator.overflows(
-                            group = RsvpGroupMeasurement(
-                                textWidthPx = synchronousLayout.size.width.toFloat(),
-                                focalGlyphCenterPx = synchronousLayout.anchorCenterX(anchor),
-                                textHeightPx = synchronousLayout.size.height.toFloat()
-                            ),
-                            viewportWidthPx = boxWidthPx,
-                            markerXPx = markerXPx,
-                            horizontalPaddingPx = with(density) { 12.dp.toPx() }
-                        )
-
-                        Layout(
-                            content = {
-                                Text(
-                                    text = annotatedText,
-                                    fontSize = layoutFontSizeSp.sp,
-                                    style = baseStyle.copy(fontSize = layoutFontSizeSp.sp),
-                                    softWrap = false,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Clip
-                                )
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        ) { measurables, childConstraints ->
-                            val placeable = measurables.first().measure(
-                                Constraints(
-                                    minWidth = 0,
-                                    maxWidth = Constraints.Infinity,
-                                    minHeight = 0,
-                                    maxHeight = childConstraints.maxHeight
-                                )
-                            )
-
-                            // Always place the selected glyph's measured center at the fixed marker.
-                            val startX = RsvpTypographyCalculator.textStartX(
-                                markerXPx = markerXPx,
-                                focalGlyphCenterPx = synchronousLayout.anchorCenterX(anchor)
-                            )
-
-                            // Optical vertical centering: align optical midpoint of text to centerY
-                            val baseline = synchronousLayout.firstBaseline
-                            val centerY = childConstraints.maxHeight / 2f
-                            val opticalCenterOffset = baseline * 0.55f
-                            val startY = (centerY - opticalCenterOffset).toInt()
-
-                            layout(childConstraints.maxWidth, childConstraints.maxHeight) {
-                                placeable.place(startX.toInt(), startY)
-                            }
-                        }
-                        if (rsvpFontSizeMode == "Manuel" && currentGroupOverflows) {
-                            Text(
-                                text = "Öneri: tam görünüm için Otomatik Sığdır'ı seçin",
-                                color = Color(0xFFFFD180),
-                                fontSize = 12.sp,
-                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)
-                            )
-                        }
-                    }
-
-                    // Explicit page-readiness state: playback is holding, not skipping words.
-                    if (waitingForPlan) {
-                        Text(
-                            text = "Sayfa hazırlanıyor…",
-                            color = Color(0xFFB0BEC5),
-                            fontSize = 12.sp,
-                            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)
-                        )
-                    }
-
-                    if (planFallbackNotice) {
-                        Text(
-                            text = "Sayfa planı hazırlanamadı — standart görünüm kullanılıyor",
-                            color = Color(0xFFFFD180),
-                            fontSize = 12.sp,
-                            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)
-                        )
-                    }
+                    RsvpReadingStage(
+                        display = display,
+                        onDisplayRendered = engine::onDisplayRendered,
+                        chunkMode = chunkMode,
+                        alignmentMode = alignmentMode,
+                        baseStyle = baseStyle,
+                        bionicLevel = bionicLevel,
+                        letterColor = rsvpLetterColor,
+                        fallbackFontSizeSp = if (rsvpFontSizeMode == "Otomatik Sığdır") autoFitFontSize else rsvpFontSizeSp,
+                        showOverflowTip = rsvpFontSizeMode == "Manuel",
+                        planFallbackNotice = planFallbackNotice
+                    )
                 }
 
                 // 2. Stationary Crimson Focus Marker (Dedicated Foreground Layer, zIndex = 10f)
@@ -1047,6 +878,104 @@ fun RsvpScreen(
     }
 }
 
+/** Renders the engine's exact display, including its fallback when Auto Fit has no plan. */
+@Composable
+internal fun RsvpReadingStage(
+    display: RsvpDisplay,
+    onDisplayRendered: (RsvpDisplay) -> Unit,
+    fallbackFontSizeSp: Float,
+    chunkMode: String,
+    alignmentMode: String,
+    baseStyle: TextStyle,
+    bionicLevel: BionicLevel,
+    letterColor: Color,
+    showOverflowTip: Boolean,
+    planFallbackNotice: Boolean
+) {
+    val textMeasurer = rememberTextMeasurer(cacheSize = 64)
+    val density = LocalDensity.current
+    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        val words = display.chunk?.words
+        if (!words.isNullOrEmpty()) {
+            val style = baseStyle.copy(fontSize = (display.fontSizeSp ?: fallbackFontSizeSp).sp)
+            val baseAnchor = remember(words, chunkMode) { RsvpChunkManager.determineAnchor(words, chunkMode) }
+            val anchor = remember(words, baseAnchor, bionicLevel, alignmentMode, style, textMeasurer) {
+                if (alignmentMode == "Öbek merkezi") {
+                    val text = buildRsvpAnnotatedString(words, baseAnchor, bionicLevel)
+                    textMeasurer.measure(text, style, softWrap = false, maxLines = 1)
+                        .nearestVisibleGlyphToCenter(text.text)
+                } else baseAnchor
+            }
+            val text = remember(words, anchor, bionicLevel, letterColor) {
+                buildRsvpAnnotatedString(words, anchor, bionicLevel, orpColor = letterColor)
+            }
+            val textLayout = remember(text, style, textMeasurer) {
+                textMeasurer.measure(text, style, softWrap = false, maxLines = 1, overflow = TextOverflow.Clip)
+            }
+            val focalCenter = textLayout.anchorCenterX(anchor)
+            val widthPx = constraints.maxWidth.toFloat()
+            val markerXPx = widthPx / 2f
+            val startX = RsvpTypographyCalculator.textStartX(markerXPx, focalCenter).toInt()
+            Layout(
+                content = {
+                    Text(
+                        text = text,
+                        style = style,
+                        softWrap = false,
+                        maxLines = 1,
+                        overflow = TextOverflow.Clip,
+                        modifier = Modifier.drawWithContent {
+                            drawContent()
+                            if (display.state != RsvpDisplayState.Waiting && size.width > 0f && size.height > 0f) {
+                                onDisplayRendered(display)
+                            }
+                        }
+                    )
+                },
+                modifier = Modifier.fillMaxSize()
+            ) { measurables, childConstraints ->
+                val placeable = measurables.first().measure(Constraints(maxHeight = childConstraints.maxHeight))
+                val opticalCenterOffset = textLayout.firstBaseline * 0.55f
+                val startY = (childConstraints.maxHeight / 2f - opticalCenterOffset).toInt()
+                layout(childConstraints.maxWidth, childConstraints.maxHeight) {
+                    placeable.place(startX, startY)
+                }
+            }
+
+            if (showOverflowTip && RsvpTypographyCalculator.overflows(
+                    group = RsvpGroupMeasurement(textLayout.size.width.toFloat(), focalCenter, textLayout.size.height.toFloat()),
+                    viewportWidthPx = widthPx,
+                    markerXPx = markerXPx,
+                    horizontalPaddingPx = with(density) { 12.dp.toPx() }
+                )
+            ) {
+                Text(
+                    text = "Öneri: tam görünüm için Otomatik Sığdır'ı seçin",
+                    color = Color(0xFFFFD180),
+                    fontSize = 12.sp,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)
+                )
+            }
+        }
+
+        if (display.state == RsvpDisplayState.Waiting) {
+            Text(
+                text = "Sayfa hazırlanıyor…",
+                color = Color(0xFFB0BEC5),
+                fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)
+            )
+        } else if (planFallbackNotice && display.state == RsvpDisplayState.Fallback) {
+            Text(
+                text = "Sayfa planı hazırlanamadı — standart görünüm kullanılıyor",
+                color = Color(0xFFFFD180),
+                fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)
+            )
+        }
+    }
+}
+
 private fun rsvpPageRanges(
     document: com.speedreader.app.domain.model.ParsedDocument,
     dynamicPages: List<com.speedreader.app.presentation.reader.ReaderPage>,
@@ -1147,34 +1076,17 @@ private suspend fun measureRsvpPagePlan(
     )
 }
 
-private fun TextLayoutResult.nearestVisibleGlyphToCenter(text: String): RsvpAnchor {
-    if (text.isEmpty()) return RsvpAnchor.GroupCenter
+internal fun TextLayoutResult.nearestVisibleGlyphToCenter(text: String): RsvpAnchor {
     var visualLeft = Float.POSITIVE_INFINITY
     var visualRight = Float.NEGATIVE_INFINITY
     val glyphs = mutableListOf<Pair<IntRange, Float>>()
-    var index = 0
-    while (index < text.length) {
-        val codePoint = text.codePointAt(index)
-        val end = index + Character.charCount(codePoint)
-        if (!Character.isWhitespace(codePoint)) {
-            val clusterEnd = (end + RsvpChunkManager.getGraphemeClusterLength(text, index) - Character.charCount(codePoint)).coerceAtMost(text.length)
-            var left = Float.POSITIVE_INFINITY
-            var right = Float.NEGATIVE_INFINITY
-            for (offset in index until clusterEnd) {
-                val bounds = getBoundingBox(offset)
-                left = minOf(left, bounds.left)
-                right = maxOf(right, bounds.right)
-            }
-            if (right > left) {
-                val range = index until clusterEnd
-                val center = (left + right) / 2f
-                glyphs += range to center
-                visualLeft = minOf(visualLeft, left)
-                visualRight = maxOf(visualRight, right)
-            }
-            index = clusterEnd
-        } else {
-            index = end
+    for (range in text.graphemeRanges()) {
+        if (text.isWhitespaceAt(range.first)) continue
+        val bounds = glyphBounds(range)
+        if (bounds.width > 0f) {
+            glyphs += range to bounds.center.x
+            visualLeft = minOf(visualLeft, bounds.left)
+            visualRight = maxOf(visualRight, bounds.right)
         }
     }
     if (glyphs.isEmpty()) return RsvpAnchor.GroupCenter
@@ -1189,30 +1101,25 @@ private fun TextLayoutResult.nearestVisibleGlyphToCenter(text: String): RsvpAnch
 
 private fun TextLayoutResult.anchorCenterX(anchor: RsvpAnchor): Float {
     val fullText = layoutInput.text.text
-    if (fullText.isEmpty()) return size.width / 2f
+    if (fullText.isEmpty() || anchor == RsvpAnchor.GroupCenter) return size.width / 2f
 
     val glyph = anchor.focalGlyph
     val start = glyph.startIndex.coerceIn(0, fullText.length - 1)
     val end = (glyph.endExclusive - 1).coerceIn(start, fullText.length - 1)
-    val boxA = getBoundingBox(start)
-    val boxB = getBoundingBox(end)
-
-    val minLeft = minOf(boxA.left, boxB.left)
-    val maxRight = maxOf(boxA.right, boxB.right)
-    val cx = (minLeft + maxRight) / 2f
-
-    return if (maxRight > minLeft) cx else glyphCenterX(this, start)
+    val bounds = glyphBounds(start..end)
+    return if (bounds.width > 0f) bounds.center.x else getHorizontalPosition(start, usePrimaryDirection = true)
 }
 
-private fun glyphCenterX(layout: TextLayoutResult, offset: Int): Float {
-    if (layout.layoutInput.text.isEmpty()) return layout.size.width / 2f
-    val safeOffset = offset.coerceIn(0, layout.layoutInput.text.length - 1)
-    val box = layout.getBoundingBox(safeOffset)
-    return if (box.width > 0.5f) {
-        (box.left + box.right) / 2f
-    } else {
-        layout.getHorizontalPosition(safeOffset, usePrimaryDirection = true)
+private fun TextLayoutResult.glyphBounds(range: IntRange): Rect {
+    var bounds = getBoundingBox(range.first)
+    for (offset in range.first + 1..range.last) {
+        val next = getBoundingBox(offset)
+        bounds = Rect(
+            minOf(bounds.left, next.left), minOf(bounds.top, next.top),
+            maxOf(bounds.right, next.right), maxOf(bounds.bottom, next.bottom)
+        )
     }
+    return bounds
 }
 
 private fun buildRsvpAnnotatedString(
@@ -1228,11 +1135,11 @@ private fun buildRsvpAnnotatedString(
         withStyle(SpanStyle(color = defaultColor)) {
             append(base)
         }
-        if (joinedText.isNotEmpty()) {
+        if (joinedText.isNotEmpty() && anchor != RsvpAnchor.GroupCenter) {
             val glyph = anchor.focalGlyph
             val start = glyph.startIndex.coerceIn(0, joinedText.length)
             val end = glyph.endExclusive.coerceIn(start, joinedText.length)
-            if (end > start && !joinedText.substring(start, end).all { it.isWhitespace() }) {
+            if (end > start && !joinedText.isWhitespaceAt(start)) {
                 addStyle(SpanStyle(color = orpColor), start, end)
             }
         }

@@ -36,12 +36,14 @@ class NormalReaderViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle
 ) : ViewModel() {
     val bookUriString: String = savedStateHandle.get<String>("bookUri") ?: ""
+    internal val sessionOwner = Any()
 
     private val _isLoading = MutableStateFlow(true)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
     private val _document = MutableStateFlow<ParsedDocument?>(null)
     val document: StateFlow<ParsedDocument?> = _document.asStateFlow()
+    internal val readingTimeCosts = observeReadingTimeCosts(document, settingsRepository, viewModelScope)
 
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
