@@ -134,6 +134,9 @@ class SettingsRepository @Inject constructor(
 
     // RSVP setters
     suspend fun setRsvpWpm(wpm: Int) = dataStore.edit { it[RSVP_WPM] = wpm }
+    suspend fun adjustRsvpWpm(delta: Int) = dataStore.edit {
+        it[RSVP_WPM] = ((it[RSVP_WPM] ?: 300) + delta).coerceIn(50, 1000)
+    }
     suspend fun setRsvpSmartPauseLevel(level: String) = dataStore.edit { it[RSVP_SMART_PAUSE_LEVEL] = level }
     suspend fun setRsvpLongWordDelay(enabled: Boolean) = dataStore.edit { it[RSVP_LONG_WORD_DELAY] = enabled }
     suspend fun setRsvpParagraphDelay(level: String) = dataStore.edit { it[RSVP_PARAGRAPH_DELAY] = level }

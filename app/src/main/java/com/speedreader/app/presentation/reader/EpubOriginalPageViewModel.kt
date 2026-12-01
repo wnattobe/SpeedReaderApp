@@ -9,7 +9,9 @@ import com.speedreader.app.data.local.BookDao
 import com.speedreader.app.data.repository.SettingsRepository
 import com.speedreader.app.domain.statistics.ReadingSessionTracker
 import com.speedreader.app.data.parser.EpubParser
+import com.speedreader.app.data.parser.openDocumentInputStream
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,7 +77,7 @@ class EpubOriginalPageViewModel @Inject constructor(
             try {
                 withContext(Dispatchers.IO) {
                     val uri = Uri.parse(uriString)
-                    context.contentResolver.openInputStream(uri)?.use { inputStream ->
+                    context.openDocumentInputStream(uri).use { inputStream ->
                         book = EpubReader().readEpub(inputStream)
                     }
                 }
@@ -92,9 +94,13 @@ class EpubOriginalPageViewModel @Inject constructor(
                 } else {
                     _errorMessage.value = "EPUB dosyası okunamadı."
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                e.printStackTrace()
-                _errorMessage.value = "Hata: ${e.message}"
+                _errorMessage.value = context.documentErrorMessage(e) ?: run {
+                    android.util.Log.e("EpubOriginalPage", "EPUB yüklenemedi", e)
+                    "EPUB dosyası okunamadı."
+                }
             } finally {
                 _isLoading.value = false
             }

@@ -1,10 +1,8 @@
 package com.speedreader.app.presentation.statistics
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -14,36 +12,35 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
 import com.speedreader.app.presentation.components.EmptyStateView
 import com.speedreader.app.presentation.components.FilterChipRow
 import com.speedreader.app.presentation.components.SectionHeader
+import com.speedreader.app.presentation.theme.AppElevation
+import com.speedreader.app.presentation.theme.AppSpacing
 
-data class ModeStats(
-    val mode: String,
-    val totalWords: Int,
-    val totalTimeMs: Long,
-    val effectiveWpm: Int,
-    val sessionCount: Int
+private data class ModeStats(val mode: String, val totalTimeMs: Long, val effectiveWpm: Int)
+
+private val timeFilterLabels = mapOf(
+    TimeFilter.TODAY to "Bugün",
+    TimeFilter.LAST_7_DAYS to "Son 7 Gün",
+    TimeFilter.LAST_30_DAYS to "Son 30 Gün",
+    TimeFilter.ALL_TIME to "Tüm Zamanlar"
 )
 
-fun formatDuration(durationMs: Long): String {
+private fun formatDuration(durationMs: Long): String {
     val totalSeconds = durationMs / 1000
     val hours = totalSeconds / 3600
     val minutes = (totalSeconds % 3600) / 60
     val seconds = totalSeconds % 60
-    return if (hours > 0) {
-        "${hours} sa ${minutes} dk"
-    } else if (minutes > 0) {
-        "${minutes} dk ${seconds} sn"
-    } else {
-        "${seconds} sn"
+    return when {
+        hours > 0 -> "$hours sa $minutes dk"
+        minutes > 0 -> "$minutes dk $seconds sn"
+        else -> "$seconds sn"
     }
 }
 
@@ -58,70 +55,19 @@ fun StatisticsScreen(
     val totalTimeMs by viewModel.totalTimeMs.collectAsState()
     val totalWords by viewModel.totalWords.collectAsState()
     val streakData by viewModel.streakData.collectAsState()
-    
     var showResetMenu by remember { mutableStateOf(false) }
-    var resetConfirmationDialog by remember { mutableStateOf<String?>(null) }
-
-    // Calculate Mode specific data
-    val modeData = sessions.groupBy { it.readingMode }.mapValues { entry ->
-        val modeSessions = entry.value
-        val sumWords = modeSessions.sumOf { it.wordsRead }
-        val sumDurationMs = modeSessions.sumOf { it.activeDurationMs }
-        val effectiveWpm = if (sumDurationMs > 0) {
-            (sumWords / (sumDurationMs / 60000.0)).toInt()
-        } else 0
-        
-        ModeStats(
-            mode = entry.key,
-            totalWords = sumWords,
-            totalTimeMs = sumDurationMs,
-            effectiveWpm = effectiveWpm,
-            sessionCount = modeSessions.size
-        )
-    }
-    
-    val totalDurationAllModes = modeData.values.sumOf { it.totalTimeMs }
-
-    // Reset Confirmation Dialog
-    if (resetConfirmationDialog != null) {
-        val target = resetConfirmationDialog!!
-        AlertDialog(
-            onDismissRequest = { resetConfirmationDialog = null },
-            icon = { Icon(Icons.Filled.DeleteSweep, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
-            title = { Text("İstatistikleri Sıfırla", fontWeight = FontWeight.Bold) },
-            text = { Text("Seçili zaman aralığına ($target) ait tüm okuma verileri kalıcı olarak silinecektir. Devam etmek istiyor musunuz?") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        when (target) {
-                            "Bugün" -> viewModel.resetToday()
-                            "Son 7 Gün" -> viewModel.resetLast7Days()
-                            "Son 30 Gün" -> viewModel.resetLast30Days()
-                            "Tüm Zamanlar" -> viewModel.resetAll()
-                        }
-                        resetConfirmationDialog = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                ) {
-                    Text("Sıfırla")
-                }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = { resetConfirmationDialog = null }) {
-                    Text("İptal")
-                }
-            }
-        )
-    }
+    var resetTarget by remember { mutableStateOf<TimeFilter?>(null) }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
                 title = {
                     Text(
-                        text = "Okuma Analitiği",
+                        "Okuma istatistikleri",
                         style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Bold
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 },
                 navigationIcon = {
@@ -134,228 +80,66 @@ fun StatisticsScreen(
                         Icon(Icons.Filled.MoreVert, contentDescription = "Seçenekler")
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground
-                )
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
             )
         }
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .background(MaterialTheme.colorScheme.background)
-                .verticalScroll(rememberScrollState())
-        ) {
-            // Zaman Filtresi Çipleri
-            val filterOptions = listOf(
-                TimeFilter.TODAY to "Bugün",
-                TimeFilter.LAST_7_DAYS to "Son 7 Gün",
-                TimeFilter.LAST_30_DAYS to "Son 30 Gün",
-                TimeFilter.ALL_TIME to "Tüm Zamanlar"
-            )
-            val currentSelectedLabel = filterOptions.find { it.first == timeFilter }?.second ?: "Son 7 Gün"
-
+        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())) {
             FilterChipRow(
-                categories = filterOptions.map { it.second },
-                selectedCategory = currentSelectedLabel,
+                categories = timeFilterLabels.values.toList(),
+                selectedCategory = timeFilterLabels.getValue(timeFilter),
                 onCategorySelected = { label ->
-                    val selected = filterOptions.find { it.second == label }?.first ?: TimeFilter.LAST_7_DAYS
-                    viewModel.setTimeFilter(selected)
+                    viewModel.setTimeFilter(timeFilterLabels.entries.first { it.value == label }.key)
                 }
             )
-
             if (sessions.isEmpty()) {
                 EmptyStateView(
                     icon = Icons.Filled.Timeline,
-                    title = "Henüz Okuma Kaydı Yok",
-                    message = "Seçili zaman aralığında kaydedilmiş okuma oturumu bulunamadı. Kitap okudukça istatistikleriniz burada belirecektir.",
-                    modifier = Modifier.padding(top = 40.dp)
+                    title = "Okuma kaydı yok",
+                    message = "Bu zaman aralığında kaydedilmiş bir okuma oturumu yok."
                 )
             } else {
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // KPI Dashboard (2x2 Grid Kartları)
+                val modes = remember(sessions) {
+                    sessions.groupBy { it.readingMode }.map { (mode, entries) ->
+                        val duration = entries.sumOf { it.activeDurationMs }
+                        val words = entries.sumOf { it.wordsRead }
+                        val wpm = if (duration > 0) (words / (duration / 60_000.0)).toInt() else 0
+                        ModeStats(mode, duration, wpm)
+                    }.sortedByDescending { it.totalTimeMs }
+                }
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.lg)
+                        .padding(bottom = AppSpacing.xxl),
+                    verticalArrangement = Arrangement.spacedBy(AppSpacing.lg)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        ModernKpiCard(
-                            title = "Toplam Süre",
-                            value = formatDuration(totalTimeMs),
-                            icon = Icons.Filled.Timer,
-                            modifier = Modifier.weight(1f)
-                        )
-                        ModernKpiCard(
-                            title = "Okunan Kelime",
-                            value = "%,d".format(totalWords),
-                            icon = Icons.Filled.MenuBook,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        ModernKpiCard(
-                            title = "Mevcut Seri",
-                            value = "${streakData.currentStreak} Gün",
-                            icon = Icons.Filled.LocalFireDepartment,
-                            modifier = Modifier.weight(1f)
-                        )
-                        ModernKpiCard(
-                            title = "En Uzun Seri",
-                            value = "${streakData.longestStreak} Gün",
-                            icon = Icons.Filled.EmojiEvents,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(24.dp))
-
-                // Mod Karşılaştırması (Ortalama WPM)
-                SectionHeader(
-                    title = "Modlara Göre Ortalama Hız",
-                    subtitle = "Her okuma modundaki gerçek okuma hızınız",
-                    icon = Icons.Filled.Speed,
-                    modifier = Modifier.padding(horizontal = 16.dp)
-                )
-
-                val modes = listOf("RSVP", "Line", "EyeGuide")
-                val displayNames = mapOf("RSVP" to "RSVP Hızlı Oku", "Line" to "Satır Okuma", "EyeGuide" to "Göz Rehberi")
-
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        val maxWpm = modeData.values.maxOfOrNull { it.effectiveWpm } ?: 1
-                        val graphMax = maxOf(maxWpm, 1).toFloat()
-
-                        modes.forEach { modeKey ->
-                            val stats = modeData[modeKey]
-                            val wpm = stats?.effectiveWpm ?: 0
-                            val name = displayNames[modeKey] ?: modeKey
-
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = name,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = if (wpm > 0) "$wpm WPM" else "Veri Yok",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (wpm > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(10.dp)
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                                ) {
-                                    if (wpm > 0) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxHeight()
-                                                .fillMaxWidth(fraction = (wpm / graphMax).coerceIn(0.05f, 1f))
-                                                .clip(RoundedCornerShape(5.dp))
-                                                .background(MaterialTheme.colorScheme.primary)
-                                        )
-                                    }
-                                }
+                    Column {
+                        SectionHeader(title = "Okuma özeti")
+                        Row(
+                            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                            horizontalArrangement = Arrangement.spacedBy(AppSpacing.md)
+                        ) {
+                            StatisticsCard(Modifier.weight(1f).fillMaxHeight(), highlighted = true) {
+                                StatisticValue("Aktif okuma süresi", formatDuration(totalTimeMs))
+                            }
+                            StatisticsCard(Modifier.weight(1f).fillMaxHeight()) {
+                                StatisticValue("Okunan kelime", "%,d".format(totalWords))
                             }
                         }
                     }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // Süre Bazlı Mod Kullanım Dağılımı
-                SectionHeader(
-                    title = "Mod Kullanım Oranları",
-                    subtitle = "Toplam aktif okuma süresinin modlara dağılımı",
-                    icon = Icons.Filled.PieChart,
-                    modifier = Modifier.padding(horizontal = 16.dp)
-                )
-
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        modes.forEach { modeKey ->
-                            val stats = modeData[modeKey]
-                            val duration = stats?.totalTimeMs ?: 0
-                            val name = displayNames[modeKey] ?: modeKey
-                            val percentage = if (totalDurationAllModes > 0) {
-                                (duration.toFloat() / totalDurationAllModes) * 100
-                            } else 0f
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = name,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = formatDuration(duration),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(end = 8.dp)
-                                    )
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        modifier = Modifier.padding(start = 4.dp)
-                                    ) {
-                                        Text(
-                                            text = "%${percentage.toInt()}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
+                    Column {
+                        SectionHeader(title = "Okuma serisi", subtitle = "Tüm zamanlar")
+                        StatisticsCard {
+                            Row(horizontalArrangement = Arrangement.spacedBy(AppSpacing.md)) {
+                                StatisticValue("Mevcut seri", "${streakData.currentStreak} gün", Modifier.weight(1f))
+                                StatisticValue("En uzun seri", "${streakData.longestStreak} gün", Modifier.weight(1f))
                             }
                         }
                     }
+                    Column {
+                        SectionHeader(title = "Okuma modları", subtitle = "Ortalama hız ve toplam süreden pay")
+                        ModeBreakdown(modes)
+                    }
                 }
-
-                Spacer(modifier = Modifier.height(32.dp))
             }
         }
     }
@@ -363,92 +147,126 @@ fun StatisticsScreen(
     if (showResetMenu) {
         ModalBottomSheet(
             onDismissRequest = { showResetMenu = false },
-            containerColor = MaterialTheme.colorScheme.surface
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(24.dp)
-            ) {
-                Text(
-                    text = "İstatistikleri Sıfırla",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Sıfırlamak istediğiniz zaman aralığını seçin:",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(16.dp))
-
-                listOf("Bugün", "Son 7 Gün", "Son 30 Gün", "Tüm Zamanlar").forEach { option ->
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(AppSpacing.xl)) {
+                Text("İstatistikleri sıfırla", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.height(AppSpacing.sm))
+                Text("Sıfırlamak istediğiniz zaman aralığını seçin.", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(AppSpacing.lg))
+                for ((filter, label) in timeFilterLabels) {
                     ListItem(
-                        headlineContent = { Text(option, fontWeight = FontWeight.SemiBold) },
+                        headlineContent = { Text(label) },
                         leadingContent = {
                             Icon(Icons.Filled.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error)
                         },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable {
-                                showResetMenu = false
-                                resetConfirmationDialog = option
-                            }
+                        colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).clickable(role = Role.Button) {
+                            showResetMenu = false
+                            resetTarget = filter
+                        }
                     )
                 }
-                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+
+    resetTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { resetTarget = null },
+            icon = { Icon(Icons.Filled.DeleteSweep, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("İstatistikleri sıfırla") },
+            text = { Text("“${timeFilterLabels.getValue(target)}” aralığındaki okuma verileri kalıcı olarak silinecek.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        when (target) {
+                            TimeFilter.TODAY -> viewModel.resetToday()
+                            TimeFilter.LAST_7_DAYS -> viewModel.resetLast7Days()
+                            TimeFilter.LAST_30_DAYS -> viewModel.resetLast30Days()
+                            TimeFilter.ALL_TIME -> viewModel.resetAll()
+                        }
+                        resetTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Sıfırla") }
+            },
+            dismissButton = { TextButton(onClick = { resetTarget = null }) { Text("İptal") } }
+        )
+    }
+}
+
+@Composable
+private fun ModeBreakdown(modes: List<ModeStats>) {
+    val maxWpm = modes.maxOf { it.effectiveWpm }.coerceAtLeast(1)
+    val totalTimeMs = modes.sumOf { it.totalTimeMs }
+    StatisticsCard {
+        modes.forEachIndexed { index, stats ->
+            if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(modeLabel(stats.mode), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (stats.effectiveWpm > 0) "${stats.effectiveWpm} WPM" else "Hız kaydı yok",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { stats.effectiveWpm.toFloat() / maxWpm },
+                    modifier = Modifier.fillMaxWidth().height(AppSpacing.xs).clip(MaterialTheme.shapes.extraSmall),
+                    trackColor = MaterialTheme.colorScheme.outlineVariant
+                )
+                val share = if (totalTimeMs > 0) 100.0 * stats.totalTimeMs / totalTimeMs else 0.0
+                Text(
+                    "${formatDuration(stats.totalTimeMs)} · %${share.toInt()}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
 }
 
+private fun modeLabel(mode: String) = when (mode) {
+    "RSVP" -> "Hızlı okuma (RSVP)"
+    "Line" -> "Satır okuma"
+    "EyeGuide" -> "Göz rehberi"
+    "Guide" -> "Hareketli rehber"
+    "Normal" -> "Normal okuma"
+    "Original" -> "Orijinal PDF"
+    "OriginalEpub" -> "Orijinal EPUB"
+    else -> mode
+}
+
 @Composable
-fun ModernKpiCard(
-    title: String,
-    value: String,
-    icon: ImageVector,
-    modifier: Modifier = Modifier
+private fun StatisticsCard(
+    modifier: Modifier = Modifier,
+    highlighted: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit
 ) {
+    val colors = MaterialTheme.colorScheme
     Card(
-        shape = RoundedCornerShape(16.dp),
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
+            containerColor = if (highlighted) colors.primaryContainer else colors.surfaceContainerLow,
+            contentColor = if (highlighted) colors.onPrimaryContainer else colors.onSurface
         ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        modifier = modifier
+        elevation = CardDefaults.cardElevation(defaultElevation = AppElevation.card)
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier.size(36.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = FontWeight.Medium
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-        }
+        Column(Modifier.fillMaxWidth().padding(AppSpacing.lg), verticalArrangement = Arrangement.spacedBy(AppSpacing.md), content = content)
+    }
+}
+
+@Composable
+private fun StatisticValue(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+        Text(label, style = MaterialTheme.typography.labelLarge)
+        Text(value, style = MaterialTheme.typography.headlineSmall.copy(fontFeatureSettings = "tnum"))
     }
 }

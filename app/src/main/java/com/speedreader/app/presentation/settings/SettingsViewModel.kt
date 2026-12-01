@@ -44,6 +44,9 @@ class SettingsViewModel @Inject constructor(
     val rsvpChunkMode: StateFlow<String> = settingsRepository.rsvpChunkModeFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "Tek Kelime")
 
+    val rsvpFontSizeMode: StateFlow<String> = settingsRepository.rsvpFontSizeModeFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "Manuel")
+
     val rsvpAlignmentMode: StateFlow<String> = settingsRepository.rsvpAlignmentModeFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "Öbek merkezi")
 
@@ -101,6 +104,10 @@ class SettingsViewModel @Inject constructor(
     
     fun setRsvpChunkMode(mode: String) {
         viewModelScope.launch { settingsRepository.setRsvpChunkMode(mode) }
+    }
+
+    fun setRsvpFontSizeMode(mode: String) {
+        viewModelScope.launch { settingsRepository.setRsvpFontSizeMode(mode) }
     }
 
     fun setRsvpAlignmentMode(mode: String) {

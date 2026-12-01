@@ -766,6 +766,33 @@ class RsvpLayoutAndChunkingTest {
     }
 
     @Test
+    fun pagePlanKeepsTheSingleWordThatSetsAnExactFitBoundary() {
+        val first = RsvpChunk(0, listOf("quick"), 1)
+        val second = RsvpChunk(1, listOf("considerable"), 2)
+        val plan = RsvpTypographyCalculator.calculatePagePlan(
+            pageRange = RsvpPageRange(0, 2),
+            measuredGroups = listOf(
+                RsvpMeasuredChunk(
+                    chunk = RsvpChunk(0, first.words + second.words, 2),
+                    measurement = RsvpGroupMeasurement(1520f, 500f, 250f),
+                    splitCandidates = listOf(
+                        RsvpMeasuredChunk(first, RsvpGroupMeasurement(420f, 180f, 250f)),
+                        RsvpMeasuredChunk(second, RsvpGroupMeasurement(1039f, 430f, 250f))
+                    )
+                )
+            ),
+            viewportWidthPx = 1080f,
+            markerXPx = 540f,
+            horizontalPaddingPx = 36f,
+            availableHeightPx = 372f
+        )
+
+        assertEquals(listOf(first, second), plan.chunks)
+        assertEquals(80f * (504f / 609f), plan.fontSizeSp, 0.001f)
+        assertEquals(listOf(second), plan.fontSizeLimiters)
+    }
+
+    @Test
     fun individualLongWordMayDropBelowReadableRecommendationWithoutBeingRemoved() {
         val chunk = RsvpChunk(0, listOf("olağanüstüuzunbirTürkçekelime"), 1)
         val plan = RsvpTypographyCalculator.calculatePagePlan(

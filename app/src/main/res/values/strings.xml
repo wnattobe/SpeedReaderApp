@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">SpeedReader</string>
+    <string name="document_missing">File has been deleted or is missing.</string>
+    <string name="document_permission_denied">Access to this file was lost. It may have been moved or deleted. If you can still find it, select it again from the Library.</string>
+    <string name="document_unavailable">The file is currently unavailable. Check its storage location and try again.</string>
+    <string name="library_refresh">Refresh library</string>
+    <string name="library_refreshing">Checking library files</string>
+    <string name="library_remove_book">Remove from library</string>
 </resources>

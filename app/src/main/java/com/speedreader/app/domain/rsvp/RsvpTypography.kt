@@ -110,21 +110,12 @@ object RsvpTypographyCalculator {
 
         val leftAvailable = (markerXPx - horizontalPaddingPx).coerceAtLeast(0f)
         val rightAvailable = (viewportWidthPx - horizontalPaddingPx - markerXPx).coerceAtLeast(0f)
-        var largestScaleThatFits = Float.POSITIVE_INFINITY
-
-        for (group in groups) {
-            val focal = group.focalGlyphCenterPx.coerceIn(0f, group.textWidthPx)
-            val leftExtent = focal
-            val rightExtent = group.textWidthPx - focal
-            if (leftExtent > 0f) largestScaleThatFits = minOf(largestScaleThatFits, leftAvailable / leftExtent)
-            if (rightExtent > 0f) largestScaleThatFits = minOf(largestScaleThatFits, rightAvailable / rightExtent)
-            if (group.textHeightPx > 0f && availableHeightPx.isFinite()) {
-                largestScaleThatFits = minOf(largestScaleThatFits, availableHeightPx / group.textHeightPx)
-            }
+        val sizeLimit = groups.minOf { group ->
+            fontSizeLimit(group, referenceFontSizeSp, leftAvailable, rightAvailable, availableHeightPx)
         }
 
-        if (!largestScaleThatFits.isFinite()) return maximumFontSizeSp
-        val fitted = referenceFontSizeSp * largestScaleThatFits * safetyFactor
+        if (!sizeLimit.isFinite()) return maximumFontSizeSp
+        val fitted = sizeLimit * safetyFactor
         // The readability minimum is advisory: an unusually long token may require a smaller size.
         return fitted.coerceIn(1f, maximumFontSizeSp)
     }
@@ -178,6 +169,12 @@ object RsvpTypographyCalculator {
             maximumFontSizeSp = maximumFontSizeSp,
             safetyFactor = safetyFactor
         )
+        val leftAvailable = (markerXPx - horizontalPaddingPx).coerceAtLeast(0f)
+        val rightAvailable = (viewportWidthPx - horizontalPaddingPx - markerXPx).coerceAtLeast(0f)
+        // Compare in font-size units so the word that set the limit still fits after rounding.
+        fun sizeLimit(candidate: RsvpMeasuredChunk): Float = fontSizeLimit(
+            candidate.measurement, referenceFontSizeSp, leftAvailable, rightAvailable, availableHeightPx
+        )
 
         val planned = mutableListOf<RsvpMeasuredChunk>()
         for ((group, options, _) in splitOptions) {
@@ -191,11 +188,8 @@ object RsvpTypographyCalculator {
                     .asSequence()
                     .filter { it.chunk.startIndex == cursor && it.chunk.endExclusiveIndex <= group.chunk.endExclusiveIndex }
                     .sortedByDescending { it.chunk.endExclusiveIndex }
-                    .firstOrNull { fitsAtSize(
-                        it.measurement, size, referenceFontSizeSp,
-                        viewportWidthPx, markerXPx, horizontalPaddingPx, availableHeightPx
-                    ) }
-                    ?: error("Missing fitting single-word fallback at index $cursor")
+                    // A single word is the fallback even if the viewport is too small at 1sp.
+                    .first { it.chunk.size == 1 || size <= sizeLimit(it) }
                 planned += candidate
                 cursor = candidate.chunk.endExclusiveIndex
             }
@@ -203,10 +197,7 @@ object RsvpTypographyCalculator {
 
         val limiterChunks = if (size < maximumFontSizeSp) {
             sizeConstraints.filter {
-                !fitsAtSize(
-                    it.measurement, size + 0.01f, referenceFontSizeSp,
-                    viewportWidthPx, markerXPx, horizontalPaddingPx, availableHeightPx
-                )
+                size + 0.01f > sizeLimit(it)
             }.map { it.chunk }.distinctBy { it.startIndex to it.endExclusiveIndex }
         } else emptyList()
         val chunksByStart = planned.groupBy { it.chunk.startIndex }.mapValues { (_, alternatives) ->
@@ -220,22 +211,21 @@ object RsvpTypographyCalculator {
         )
     }
 
-    private fun fitsAtSize(
+    private fun fontSizeLimit(
         group: RsvpGroupMeasurement,
-        fontSizeSp: Float,
         referenceFontSizeSp: Float,
-        viewportWidthPx: Float,
-        markerXPx: Float,
-        horizontalPaddingPx: Float,
+        leftAvailable: Float,
+        rightAvailable: Float,
         availableHeightPx: Float
-    ): Boolean {
-        val scale = fontSizeSp / referenceFontSizeSp
-        val focal = group.focalGlyphCenterPx * scale
-        val width = group.textWidthPx * scale
-        val height = group.textHeightPx * scale
-        return markerXPx - focal >= horizontalPaddingPx &&
-            markerXPx + (width - focal) <= viewportWidthPx - horizontalPaddingPx &&
-            height <= availableHeightPx
+    ): Float {
+        val leftExtent = group.focalGlyphCenterPx.coerceIn(0f, group.textWidthPx)
+        val rightExtent = group.textWidthPx - leftExtent
+        val leftScale = if (leftExtent > 0f) leftAvailable / leftExtent else Float.POSITIVE_INFINITY
+        val rightScale = if (rightExtent > 0f) rightAvailable / rightExtent else Float.POSITIVE_INFINITY
+        val heightScale = if (group.textHeightPx > 0f && availableHeightPx.isFinite()) {
+            availableHeightPx / group.textHeightPx
+        } else Float.POSITIVE_INFINITY
+        return referenceFontSizeSp * minOf(leftScale, rightScale, heightScale)
     }
 
     /** Places the selected focal glyph center on the fixed marker, with no edge clamping. */

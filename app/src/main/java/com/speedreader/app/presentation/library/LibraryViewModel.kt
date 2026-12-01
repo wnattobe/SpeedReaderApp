@@ -3,55 +3,72 @@ package com.speedreader.app.presentation.library
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.speedreader.app.data.local.BookDao
+import com.speedreader.app.data.parser.DocumentAuthorExtractor
+import com.speedreader.app.data.parser.isDocumentMissing
+import com.speedreader.app.data.repository.SettingsRepository
 import com.speedreader.app.domain.model.Book
+import com.speedreader.app.domain.usecase.CoverExtractor
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
-import com.speedreader.app.data.repository.SettingsRepository
-import com.speedreader.app.domain.usecase.CoverExtractor
-import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
+internal data class LibraryBookPreview(val coverPath: String?, val author: String?)
+
 @HiltViewModel
-class LibraryViewModel @Inject constructor(
+class LibraryViewModel @Inject internal constructor(
     private val bookDao: BookDao,
     private val coverExtractor: CoverExtractor,
+    private val authorExtractor: DocumentAuthorExtractor,
     val settingsRepository: SettingsRepository,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
 
+    private companion object {
+        // Library and Recent Books have separate ViewModels but write to the same shelf.
+        val libraryChanges = Mutex()
+    }
+
     private val _searchQuery = MutableStateFlow("")
     val searchQuery = _searchQuery.asStateFlow()
 
-    private val _coverUpdateTrigger = MutableStateFlow(0)
-    private val extractionAttempts = mutableSetOf<String>()
+    private val _bookPreviews = MutableStateFlow<Map<String, LibraryBookPreview>>(emptyMap())
+    internal val bookPreviews = _bookPreviews.asStateFlow()
+    private val requestedPreviews = mutableMapOf<String, Any>()
+    private val previewPermit = Semaphore(1)
+    private val _isRefreshing = MutableStateFlow(false)
+    internal val isRefreshing = _isRefreshing.asStateFlow()
 
-    val books: StateFlow<List<Book>> = combine(
-        bookDao.getAllBooks(),
-        _searchQuery,
-        _coverUpdateTrigger
-    ) { entities, query, _ ->
-        entities.filter { 
-            query.isEmpty() || it.title.contains(query, ignoreCase = true)
-        }.map { entity ->
+    val books: StateFlow<List<Book>> = bookDao.getAllBooks().map { entities ->
+        entities.map { entity ->
             Book(
                 uriString = entity.uriString,
                 title = entity.title,
                 format = entity.format,
-                progressPercent = entity.progressPercent
+                lastReadPosition = entity.lastReadPosition,
+                totalWords = entity.totalWords,
+                progressPercent = entity.progressPercent,
+                lastPdfPage = entity.lastPdfPage
             )
         }
     }.stateIn(
@@ -70,19 +87,47 @@ class LibraryViewModel @Inject constructor(
         }
     }
     
-    fun getCoverPath(book: Book): String {
-        val path = coverExtractor.getCoverPath(context, book.uriString)
-        val file = java.io.File(path)
-        if ((!file.exists() || file.length() == 0L) && !extractionAttempts.contains(book.uriString)) {
-            extractionAttempts.add(book.uriString)
-            viewModelScope.launch(Dispatchers.IO) {
-                val extracted = coverExtractor.extractAndSaveCover(context, Uri.parse(book.uriString), book.format)
-                if (extracted != null) {
-                    _coverUpdateTrigger.value += 1
+    internal fun loadPreview(book: Book) {
+        val request = Any()
+        if (requestedPreviews.putIfAbsent(book.uriString, request) != null) return
+        viewModelScope.launch {
+            val preview = previewPermit.withPermit {
+                withContext(Dispatchers.IO) {
+                    val uri = Uri.parse(book.uriString)
+                    LibraryBookPreview(
+                        coverPath = coverExtractor.extractAndSaveCover(context, uri, book.format),
+                        author = authorExtractor.read(context, uri, book.format)
+                    )
                 }
             }
+            if (requestedPreviews[book.uriString] === request) {
+                _bookPreviews.update { it + (book.uriString to preview) }
+            }
         }
-        return path
+    }
+
+    internal fun refreshLibrary() {
+        if (!_isRefreshing.compareAndSet(expect = false, update = true)) return
+        viewModelScope.launch {
+            try {
+                for (entry in bookDao.getAllBooks().first()) {
+                    val removed = withContext(Dispatchers.IO) {
+                        libraryChanges.withLock {
+                            if (!context.isDocumentMissing(Uri.parse(entry.uriString))) return@withLock false
+                            bookDao.deleteBookByUri(entry.uriString)
+                            true
+                        }
+                    }
+                    if (removed) forgetPreview(entry.uriString)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("LibraryViewModel", "Kitaplık yenilenemedi", e)
+            } finally {
+                _isRefreshing.value = false
+            }
+        }
     }
 
     fun addDocument(context: Context, uri: Uri) {
@@ -103,12 +148,11 @@ class LibraryViewModel @Inject constructor(
                 val fileName = getFileName(context, documentUri) ?: "Unknown Document"
                 val extension = if (fileName.endsWith(".epub", ignoreCase = true)) "EPUB" else "PDF"
 
-                bookDao.upsertBookMetadata(documentUri.toString(), fileName, extension)
-                
-                // Extract cover in background
-                launch(Dispatchers.IO) {
-                    coverExtractor.extractAndSaveCover(context, documentUri, extension)
+                libraryChanges.withLock {
+                    bookDao.upsertBookMetadata(documentUri.toString(), fileName, extension)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
             }
@@ -129,6 +173,8 @@ class LibraryViewModel @Inject constructor(
                     if (documentFile != null && documentFile.isDirectory) {
                         scanDirectoryForBooks(documentFile)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     e.printStackTrace()
                 }
@@ -147,11 +193,8 @@ class LibraryViewModel @Inject constructor(
                 if (isPdf || isEpub) {
                     val format = if (isEpub) "EPUB" else "PDF"
                     val documentUri = file.uri
-                    bookDao.upsertBookMetadata(documentUri.toString(), name, format)
-                    
-                    // Extract cover in background
-                    viewModelScope.launch(Dispatchers.IO) {
-                        coverExtractor.extractAndSaveCover(context, documentUri, format)
+                    libraryChanges.withLock {
+                        bookDao.upsertBookMetadata(documentUri.toString(), name, format)
                     }
                 }
             }
@@ -181,13 +224,21 @@ class LibraryViewModel @Inject constructor(
     }
 
     fun deleteBook(uriString: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             try {
-                bookDao.deleteBookByUri(uriString)
+                libraryChanges.withLock { bookDao.deleteBookByUri(uriString) }
+                forgetPreview(uriString)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }
+    }
+
+    private fun forgetPreview(uriString: String) {
+        requestedPreviews.remove(uriString)
+        _bookPreviews.update { it - uriString }
     }
 
     fun resetProgress(uriString: String) {

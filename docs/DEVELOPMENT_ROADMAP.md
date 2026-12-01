@@ -167,6 +167,28 @@ Bu üç görev tamamlanmadan geniş çaplı refactor veya yeni bağımlılık ek
 
 ## Known Issues / Technical Debt (Short-Term)
 
+### Çözüldü — 29 Kasım 2026
+
+| Sorun | Durum | Düzeltme ve doğrulama |
+|---|---|---|
+| RSVP Auto Fit beklerken metin görünmeden konumun ilerlemesi veya konum seçiminin takılması | **Çözüldü** | Plan beklemeleri belge ve konum sürümüne bağlı. Konum seçimi eski beklemeyi iptal ediyor; zaman aşımında yedek metin çizilmeden okuma ilerlemiyor. `SpeedReadingEngineTimingTest` ve `RsvpReadingStageTest` bunu doğruluyor. |
+| RSVP Auto Fit'in tam sığan tek kelimeyi atlaması | **Çözüldü** | Punto hesabı ve öbek seçimi aynı sınırı kullanıyor; sığmayan öbekler tek kelimelere ayrılabiliyor. Tam sınır birim testi ve S22'de öbekli oynatma geçti. |
+| İstatistikte konum atlamalarının kelime, Auto Fit beklemesinin aktif süre olarak sayılması | **Çözüldü** | Yalnız tamamlanan gösterimler kelimeye, etkin okuma da süreye ekleniyor. `ReadingSessionTrackerTest` atlamaları, beklemeleri ve duraklamaları kapsıyor. |
+| ETA'nın çizim sırasında tüm metni taraması ve Hareketli Rehber'in her karede ağırlıkları hesaplaması | **Çözüldü** | ETA birikimli süreleri arka planda hesaplıyor; rehber birikimli ağırlıkları planında saklıyor. `ReadingTimeEstimatorTest` ve `ReadingGuideTest` geçti. |
+| ORP'nin birleşik karakterleri bölmesi ve satıra taşan bir kelimenin iki kez sayılması | **Çözüldü** | Odak hesapları grafem sınırlarını koruyor; birden fazla satıra taşan kelime tek kimlikle izleniyor. `RsvpLayoutAndChunkingTest`, `RsvpReadingStageTest` ve `ReadingGuideLayoutTest` geçti. |
+| Okuyucu kontrolleri gizlenirken RSVP sahnesinin yer değiştirmesi ve büyük yazıda son ayara erişilememesi | **Çözüldü** | Kontroller gizlenirken RSVP sahnesi sabit kalıyor ve tek dokunuşla geri geliyor. Okuma modu seçicisi kaydırılabiliyor; ayarların son düğmesi sistem gezinme çubuğunun üstünde kalıyor. `ReaderChromeTest` ve S22 kontrolü geçti. |
+| İlerleme yüzdesi %0'a yuvarlandığında devam seçeneğinin kaybolması ve bazı okuma modlarının istatistikte görünmemesi | **Çözüldü** | Devam seçeneği kayıtlı kelime veya PDF sayfasını kullanıyor. İstatistik, kaydedilmiş tüm modları ortak okuma süresi üzerinden gösteriyor. S22'de kayıtlı konuma dönüş ve beş modun gösterimi doğrulandı. |
+| Silinen PDF ve EPUB dosyalarının bozuk dosya hatası vermesi | **Çözüldü** | Kitaplık kartı ve **Okunanlar → Okumaya devam et** üzerinden yokluğu doğrulanan dosyalar için “Dosya silinmiş veya bulunamıyor.” gösterilir. Okuyucular, kayıp SAF izni ve geçici erişim sorunları için ayrı mesajlar gösterir. |
+| Yokluğu doğrulanmış PDF ve EPUB kayıtlarının kitaplıkta kalması | **Çözüldü** | **Kütüphaneyi yenile**, kaynağının eksik olduğu doğrulanan kayıtları kaldırır. Sağlayıcıdan gelen boş yanıt veya kayıp SAF izni tek başına silinme kanıtı değildir. Böyle bir kayıt ve ilerlemesi korunur; kullanıcı dosyayı yeniden seçebilir veya kitaplıkta karta uzun basarak **Kitaplıktan kaldır** seçeneğini kullanabilir. Kaynak dosya ve okuma oturumu geçmişi silinmez. |
+
+**PDF/EPUB doğrulaması (29 Kasım 2026):**
+
+- `testDebugUnitTest`: 22 test sınıfında **191/191**; `-PisolatedDeviceTests=true installDebug connectedDebugAndroidTest`: Galaxy S22 (SM-S901E, Android 16) üzerinde `com.speedreader.app.devicecheck` ile **14/14**. Hata veya atlanan test yok.
+- `LibraryDocumentAccessTest`, bellek içi Room ile kitaplık kartını, Okunanlar devam eylemini, iki biçimin metin ayrıştırmasını ve yenilemede geçerli veya erişimi belirsiz kayıtların ilerlemesinin korunmasını kapsıyor. Düzeltmeden önce boş sağlayıcı yanıtını silinme sayan iki test başarısız oldu; düzeltmeden sonra ikisi de geçti.
+- S22'de klasör seçiciyle eklenen PDF ve alt klasörü silinen EPUB eksik dosya mesajını gösterdi. Yenileme bu iki kaydı kaldırdı ve tek tek belge seçiciyle eklenen geçerli PDF ve EPUB'u korudu. İki belge de metin ve orijinal görünümde açıldı. Downloads, dosyalar silinince iki SAF iznini geri çekti: kitaplar yenilemede korundu, okuyucu erişim kaybı mesajını gösterdi ve iki kayıt da elle kaldırılabildi. İzole uygulamanın `logcat` kaydında çökme, ANR veya tipografi hatası saptanmadı.
+
+### Açık
+
 - **Kısaltmalar ve noktalama:** Öbekleyici ile `SmartPauseCalculator` `örn.`, `av.` ve `3.14.` gibi belirteçleri farklı yorumlayabiliyor. `ParsedDocument` ile birlikte taşınan ortak, değişmez bir sınır analizi modeli oluşturun; öbekleme, cümle atlama ve akıllı duraklar aynı analizi kullansın.
 - **Zamanlama politikası:** `SpeedReadingEngine`, `ReadingTimeEstimator` ve `ReadingGuide` için ortak bir zamanlama politikası tanımlayın; aynı ayarlarda kelime ve paragraf beklemelerini tutarlı hesaplayın.
 - **PDF metin akışı:** `PdfTextReflow.buildParagraphs()` içindeki satır sonu tirelerini birleştirme uç durumlarını ve tek sayfa ile tüm kitap çıkarımı arasındaki farkları test belgeleriyle inceleyin.

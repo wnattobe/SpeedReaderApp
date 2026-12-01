@@ -2,14 +2,8 @@ package com.speedreader.app.presentation.reader
 
 import android.net.Uri
 
-import androidx.compose.animation.*
-
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-
-import androidx.compose.foundation.clickable
-
-import androidx.compose.foundation.gestures.detectTapGestures
 
 import androidx.compose.foundation.layout.*
 
@@ -21,8 +15,6 @@ import androidx.compose.foundation.shape.CircleShape
 
 import androidx.compose.material.icons.Icons
 
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -30,10 +22,6 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-
-import androidx.compose.material.icons.filled.Pause
-
-import androidx.compose.material.icons.filled.PlayArrow
 
 import androidx.compose.material.icons.filled.Settings
 
@@ -49,8 +37,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.luminance
 
 import androidx.compose.ui.platform.LocalContext
 
@@ -59,8 +46,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
 
 import androidx.compose.ui.text.font.FontFamily
-
-import androidx.compose.ui.text.style.TextAlign
 
 import androidx.compose.ui.unit.dp
 
@@ -74,7 +59,7 @@ import com.speedreader.app.presentation.utils.BionicLevel
 
 import com.speedreader.app.presentation.utils.BionicTextBuilder
 
-import com.speedreader.app.domain.rsvp.ReadingTimeEstimator
+import com.speedreader.app.presentation.theme.AppSpacing
 
 import com.speedreader.app.domain.reader.EyeGuideMotion
 import com.speedreader.app.domain.reader.ReadingGuide
@@ -125,8 +110,6 @@ private fun TextLayoutResult.lineWordCounts(text: String): List<Int> {
 
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
-
 @Composable
 
 fun LineReaderScreen(
@@ -152,6 +135,7 @@ fun LineReaderScreen(
     }
 
     val isLoading by viewModel.isLoading.collectAsState()
+    val errorMessage by viewModel.errorMessage.collectAsState()
 
     val document by viewModel.document.collectAsState()
 
@@ -196,7 +180,7 @@ fun LineReaderScreen(
 
     
 
-    val isDark = themeName == "Koyu"
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.18f
 
     val resolvedColor = resolveHighlightColor(highlightColorName, isDark)
 
@@ -218,7 +202,9 @@ fun LineReaderScreen(
 
     
 
-    var showControls by remember { mutableStateOf(true) }
+    var showControls by rememberPlaybackChrome(isPlaying)
+    var showSettings by remember { mutableStateOf(false) }
+    var showSpeed by remember { mutableStateOf(false) }
 
     var eyeGuidePath by remember { mutableStateOf("Satır boyunca") }
 
@@ -305,18 +291,6 @@ fun LineReaderScreen(
 
         textScrollState.scrollTo(0)
 
-    }
-
-    // In Guide mode the control panel would cover the line being read, so it steps aside while
-    // playback runs and comes back as soon as the reader pauses.
-    LaunchedEffect(isPlaying, mode) {
-        if (mode != "Guide") return@LaunchedEffect
-        if (isPlaying) {
-            delay(3000)
-            showControls = false
-        } else {
-            showControls = true
-        }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -581,19 +555,70 @@ fun LineReaderScreen(
 
     }
 
-    Box(
+    val title = when (mode) {
+        "Line" -> "Satır Bazlı Okuma"
+        "Guide" -> "Hareketli Okuma Rehberi"
+        else -> "Göz Rehberi"
+    }
+    val doc = document
+    val totalWords = doc?.totalWords ?: 0
+    val bookProgress = if (totalWords > 0) (currentWordIndex ?: 0).toFloat() / totalWords else 0f
+    val pageLabel = if (doc?.isPdf == true && currentPage != null) {
+        "Sayfa ${currentPage.sourcePdfPage} / ${doc.totalSourcePages}"
+    } else if (pages.isNotEmpty()) {
+        "Sayfa ${currentPageIndex + 1} / ${pages.size}"
+    } else "Sayfa"
+    val settings = viewModel.settingsRepository
 
-        modifier = Modifier
-
-            .fillMaxSize()
-
-            .background(MaterialTheme.colorScheme.background)
-
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-
+    ReaderChrome(
+        controlsVisible = showControls,
+        onCanvasTap = { showControls = !showControls },
+        topBar = {
+            ReaderTopBar(title = title, onBack = { navController.popBackStack() }) {
+                ReaderIconButton(Icons.Filled.Settings, "Okuma ayarları", { showSettings = true })
+            }
+        },
+        dock = {
+            ReaderDock(actions = {
+                ReaderPlaybackControls(
+                    isPlaying = isPlaying,
+                    onPlayPause = { isPlaying = !isPlaying },
+                    onSpeedChange = { delta -> coroutineScope.launch { settings.adjustRsvpWpm(delta) } },
+                    previousIcon = Icons.Filled.KeyboardArrowUp,
+                    previousLabel = "Önceki satır",
+                    onPrevious = { changeLineOrPage(-1, 0) },
+                    nextIcon = Icons.Filled.KeyboardArrowDown,
+                    nextLabel = "Sonraki satır",
+                    onNext = { changeLineOrPage(1, 0) },
+                    enabled = currentPageWords > 0
+                )
+            }) {
+                ReaderDockMetrics(wpm, readingEstimate, bookProgress, pageLabel, onSpeedClick = { showSpeed = true })
+                ReaderPositionControls(
+                    previousIcon = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                    previousLabel = "Önceki sayfa",
+                    onPrevious = { changeLineOrPage(0, -1) },
+                    nextIcon = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    nextLabel = "Sonraki sayfa",
+                    onNext = { changeLineOrPage(0, 1) },
+                    enabled = pages.size > 1
+                ) {
+                    LinearProgressIndicator(
+                        progress = { bookProgress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
     ) {
 
-        if (isLoading || pages.isEmpty()) {
+        if (!isLoading && errorMessage != null) {
+            Text(
+                text = errorMessage.orEmpty(),
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.align(Alignment.Center).padding(AppSpacing.lg)
+            )
+        } else if (isLoading || pages.isEmpty()) {
 
             CircularProgressIndicator(modifier = Modifier.align(Alignment.Center), color = MaterialTheme.colorScheme.onBackground)
 
@@ -613,13 +638,7 @@ fun LineReaderScreen(
 
                     .fillMaxSize()
 
-                    .pointerInput(Unit) {
-
-                        detectTapGestures(onTap = { showControls = !showControls })
-
-                    }
-
-                    .padding(start = 16.dp, end = 16.dp, top = 72.dp, bottom = 120.dp)
+                    .padding(horizontal = AppSpacing.lg, vertical = AppSpacing.sm)
                     .onSizeChanged { textViewportHeight = it.height },
 
                 contentAlignment = Alignment.TopStart
@@ -814,349 +833,51 @@ fun LineReaderScreen(
 
         }
 
-        AnimatedVisibility(
-
-            visible = showControls,
-
-            enter = slideInVertically(initialOffsetY = { -it }),
-
-            exit = slideOutVertically(targetOffsetY = { -it }),
-
-            modifier = Modifier.align(Alignment.TopCenter)
-
-        ) {
-
-            TopAppBar(
-
-                title = {
-                    Text(
-                        when (mode) {
-                            "Line" -> "Satır Bazlı Okuma"
-                            "Guide" -> "Hareketli Okuma Rehberi"
-                            else -> "Göz Rehberi"
-                        },
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                },
-
-                navigationIcon = {
-
-                    IconButton(onClick = { navController.popBackStack() }) {
-
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Geri", tint = MaterialTheme.colorScheme.onBackground)
-
-                    }
-
-                },
-
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.95f))
-
-            )
-
-        }
-
-        AnimatedVisibility(
-
-            visible = showControls,
-
-            enter = slideInVertically(initialOffsetY = { it }),
-
-            exit = slideOutVertically(targetOffsetY = { it }),
-
-            modifier = Modifier.align(Alignment.BottomCenter)
-
-        ) {
-
-            Surface(
-
-                color = MaterialTheme.colorScheme.background.copy(alpha = 0.95f),
-
-                modifier = Modifier.fillMaxWidth()
-
-            ) {
-
-                Column(modifier = Modifier.padding(16.dp)) {
-
-                    Row(
-
-                        modifier = Modifier.fillMaxWidth(),
-
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-
-                        verticalAlignment = Alignment.CenterVertically
-
-                    ) {
-
-                        IconButton(onClick = { changeLineOrPage(0, -1) }) {
-
-                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Önceki Sayfa", tint = MaterialTheme.colorScheme.onBackground)
-
-                        }
-
-                        
-
-                        IconButton(onClick = { changeLineOrPage(-1, 0) }) {
-
-                            Icon(Icons.Filled.KeyboardArrowUp, "Önceki Satır", tint = MaterialTheme.colorScheme.onBackground)
-
-                        }
-
-                        IconButton(onClick = { isPlaying = !isPlaying }) {
-
-                            Icon(
-
-                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-
-                                contentDescription = "Play/Pause",
-
-                                tint = MaterialTheme.colorScheme.onBackground,
-
-                                modifier = Modifier.size(48.dp)
-
-                            )
-
-                        }
-
-                        IconButton(onClick = { changeLineOrPage(1, 0) }) {
-
-                            Icon(Icons.Filled.KeyboardArrowDown, "Sonraki Satır", tint = MaterialTheme.colorScheme.onBackground)
-
-                        }
-
-                        
-
-                        IconButton(onClick = { changeLineOrPage(0, 1) }) {
-
-                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Sonraki Sayfa", tint = MaterialTheme.colorScheme.onBackground)
-
-                        }
-
-                    }
-
-                    
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    
-
-                    Text("Hız (WPM): $wpm", color = MaterialTheme.colorScheme.onBackground)
-
-                    if (readingEstimate != null) {
-
-                        Text(
-
-                            text = if (readingEstimate.remainingWords == 0) "Kitap tamamlandı" else
-
-                                "Kalan ${readingEstimate.remainingWords} kelime • ${ReadingTimeEstimator.formatDuration(readingEstimate.remainingMinutes)} • Bitiş ~${readingEstimate.completionTime}",
-
-                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f),
-
-                            fontSize = 12.sp
-
-                        )
-
-                    } else if (document != null) {
-
-                        Text("Okuma süresi hesaplanamıyor", color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f), fontSize = 12.sp)
-
-                    }
-
-                    Slider(
-
-                        value = wpm.toFloat(),
-
-                        onValueChange = { coroutineScope.launch { viewModel.settingsRepository.setRsvpWpm(it.toInt()) } },
-
-                        valueRange = 100f..1000f,
-
-                        steps = 90
-
-                    )
-
-                    if (mode == "Guide") {
-
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        Text("Çizgi Rengi", color = MaterialTheme.colorScheme.onBackground)
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-                        ) {
-                            ReadingGuideColor.entries.forEach { entry ->
-                                val isSelected = entry.displayName == guideColorName
-                                Button(
-                                    onClick = { coroutineScope.launch { viewModel.settingsRepository.setReadingGuideColor(entry.displayName) } },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = if (isSelected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.2f)
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                    shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp)
-                                ) {
-                                    Box(modifier = Modifier.size(10.dp).background(entry.color, CircleShape))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        entry.displayName,
-                                        color = MaterialTheme.colorScheme.background,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(12.dp))
-
-                        Text("Kalınlık: ${(guideThickness * 10).toInt() / 10f} dp", color = MaterialTheme.colorScheme.onBackground, fontSize = 13.sp)
-
-                        Slider(
-                            value = guideThickness,
-                            onValueChange = { value -> coroutineScope.launch { viewModel.settingsRepository.setReadingGuideThickness(value) } },
-                            valueRange = 1f..8f,
-                            steps = 13
-                        )
-
-                        Text("Parlaklık: %${(guideGlow * 100).toInt()}", color = MaterialTheme.colorScheme.onBackground, fontSize = 13.sp)
-
-                        Slider(
-                            value = guideGlow,
-                            onValueChange = { value -> coroutineScope.launch { viewModel.settingsRepository.setReadingGuideGlow(value) } },
-                            valueRange = 0f..1f,
-                            steps = 9
-                        )
-
-                    } else if (mode == "EyeGuide") {
-
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        Text("Rehber Modu", color = MaterialTheme.colorScheme.onBackground)
-
-                        FlowRow(
-
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-
-                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-
-                        ) {
-
-                            listOf("Satır boyunca", "Sütun şeklinde").forEach { path ->
-
-                                Button(
-
-                                    onClick = { eyeGuidePath = path },
-
-                                    colors = ButtonDefaults.buttonColors(
-
-                                        containerColor = if (eyeGuidePath == path) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.2f)
-
-                                    ),
-
-                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-
-                                    shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp)
-
-                                ) {
-
-                                    Text(path, color = MaterialTheme.colorScheme.background, fontSize = 12.sp, maxLines = 1, softWrap = false)
-
-                                }
-
-                            }
-
-                        }
-
-                        Spacer(modifier = Modifier.height(12.dp))
-
-                        Text("Hareket Biçimi", color = MaterialTheme.colorScheme.onBackground)
-
-                        FlowRow(
-
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-
-                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-
-                        ) {
-
-                            EyeGuideMotion.entries.forEach { motion ->
-
-                                Button(
-
-                                    onClick = { coroutineScope.launch { viewModel.settingsRepository.setEyeGuideMotionMode(motion.displayName) } },
-
-                                    colors = ButtonDefaults.buttonColors(containerColor = if (eyeGuideMotion == motion) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.2f)),
-
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-
-                                    shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp)
-
-                                ) { Text(motion.displayName, color = MaterialTheme.colorScheme.background, fontSize = 11.sp, maxLines = 1, softWrap = false) }
-
-                            }
-
-                        }
-
-                        if (eyeGuideMotion == EyeGuideMotion.WORD_STEP) {
-
-                            Text("Kelime adımı, metin düzeninden ölçülen karakter kutularıyla yaklaşık hizalanır.", color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f), fontSize = 11.sp)
-
-                        }
-
-                    } else if (mode == "Line") {
-
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        Text("Biyonik Okuma Vurgusu", color = MaterialTheme.colorScheme.onBackground)
-
-                        FlowRow(
-
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-
-                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-
-                        ) {
-
-                            listOf("Hiçbiri", "%30 (Hafif)", "%50 (Orta)", "%70 (Güçlü)").forEach { level ->
-
-                                Button(
-
-                                    onClick = { coroutineScope.launch { viewModel.settingsRepository.setBionicLevel(level) } },
-
-                                    colors = ButtonDefaults.buttonColors(
-
-                                        containerColor = if (bionicLevelStr == level) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.2f)
-
-                                    ),
-
-                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-
-                                    shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp)
-
-                                ) {
-
-                                    Text(level.split(" ").first(), color = MaterialTheme.colorScheme.background, fontSize = 12.sp, maxLines = 1, softWrap = false)
-
-                                }
-
-                            }
-
-                        }
-
-                    }
-
-                }
-
-            }
-
-        }
-
     }
 
+    if (showSpeed) {
+        ReaderSpeedSheet(wpm, { coroutineScope.launch { settings.setRsvpWpm(it) } }, { showSpeed = false })
+    }
+    if (showSettings) {
+        ReaderSettingsSheet("Okuma ayarları", onDismiss = { showSettings = false }) {
+            when (mode) {
+                "Guide" -> ReaderSettingsSection("Hareketli rehber") {
+                    ReaderChoices("Çizgi rengi", guideColorName, ReadingGuideColor.entries.map { it.displayName }, {
+                        coroutineScope.launch { settings.setReadingGuideColor(it) }
+                    }, swatch = { ReadingGuideColor.resolve(it).color })
+                    ReaderSettingSlider("Kalınlık", guideThickness, 1f..8f, { "${it} dp" }, {
+                        coroutineScope.launch { settings.setReadingGuideThickness(it) }
+                    }, steps = 13)
+                    ReaderSettingSlider("Parlaklık", guideGlow, 0f..1f, { "%${(it * 100).toInt()}" }, {
+                        coroutineScope.launch { settings.setReadingGuideGlow(it) }
+                    }, steps = 9)
+                }
+                "EyeGuide" -> ReaderSettingsSection("Göz rehberi") {
+                    ReaderChoices("Rehber modu", eyeGuidePath, listOf("Satır boyunca", "Sütun şeklinde"), { eyeGuidePath = it })
+                    ReaderChoices("Hareket biçimi", eyeGuideMotion.displayName, EyeGuideMotion.entries.map { it.displayName }, {
+                        coroutineScope.launch { settings.setEyeGuideMotionMode(it) }
+                    })
+                    if (eyeGuideMotion == EyeGuideMotion.WORD_STEP) {
+                        Text(
+                            "Kelime adımı, metin düzeninden ölçülen karakter kutularıyla yaklaşık hizalanır.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                "Line" -> ReaderSettingsSection("Satır vurgusu") {
+                    ReaderChoices("Biyonik okuma", bionicLevelStr, listOf("Hiçbiri", "%30 (Hafif)", "%50 (Orta)", "%70 (Güçlü)"), {
+                        coroutineScope.launch { settings.setBionicLevel(it) }
+                    }) { it.substringBefore(" ") }
+                }
+            }
+            ReaderSettingsSection("Görünüm") {
+                ReaderAppearanceOptions(fontFamilyName, themeName, {
+                    coroutineScope.launch { settings.setFontFamily(it) }
+                }, {
+                    coroutineScope.launch { settings.setTheme(it) }
+                })
+            }
+        }
+    }
 }

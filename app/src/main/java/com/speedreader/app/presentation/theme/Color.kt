@@ -1,6 +1,10 @@
 package com.speedreader.app.presentation.theme
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.material3.ColorScheme
+import com.speedreader.app.domain.rsvp.RsvpAccentColors
 
 // --- RSVP Accent (Kept for compatibility if needed, though themes might override) ---
 val RSVPAccent = Color(0xFFE53935)
@@ -13,7 +17,7 @@ val LightSurface = Color(0xFFF9F7F5) // Hafif beyaz
 val LightSurfaceContainerLow = Color(0xFFF3EFEA)
 val LightSurfaceContainer = Color(0xFFEFEBE6)
 val LightSurfaceContainerHigh = Color(0xFFE8E3DD)
-val LightPrimary = Color(0xFFD84A6A) // Dengeli modern rose/pembe
+val LightPrimary = Color(0xFFA63551)
 val LightOnPrimary = Color(0xFFFFFFFF)
 val LightPrimaryContainer = Color(0xFFFFD9E1)
 val LightOnPrimaryContainer = Color(0xFF3F0018)
@@ -77,7 +81,7 @@ val SepiaSurface = Color(0xFFF9F3E5) // Bir ton daha açık
 val SepiaSurfaceContainerLow = Color(0xFFEFE5CE)
 val SepiaSurfaceContainer = Color(0xFFE8DDBF)
 val SepiaSurfaceContainerHigh = Color(0xFFDCCEA9)
-val SepiaPrimary = Color(0xFFB55D4E) // Sıcak terracotta / rose
+val SepiaPrimary = Color(0xFF914638)
 val SepiaOnPrimary = Color(0xFFFFFFFF)
 val SepiaPrimaryContainer = Color(0xFFFFDAD5)
 val SepiaOnPrimaryContainer = Color(0xFF410001)
@@ -237,7 +241,7 @@ val WarmCreamSurface = Color(0xFFF2F0E1) // Açık beige
 val WarmCreamSurfaceContainerLow = Color(0xFFEBE9D6)
 val WarmCreamSurfaceContainer = Color(0xFFE3E0C9)
 val WarmCreamSurfaceContainerHigh = Color(0xFFDAD6BA)
-val WarmCreamPrimary = Color(0xFFC75D4E) // Terracotta / rose
+val WarmCreamPrimary = Color(0xFF973F33)
 val WarmCreamOnPrimary = Color(0xFFFFFFFF)
 val WarmCreamPrimaryContainer = Color(0xFFFFDAD4)
 val WarmCreamOnPrimaryContainer = Color(0xFF3F0400)
@@ -260,3 +264,28 @@ val WarmCreamErrorContainer = Color(0xFFFFDAD6)
 val WarmCreamOnErrorContainer = Color(0xFF410002)
 val WarmCreamInverseSurface = Color(0xFF333027)
 val WarmCreamInverseOnSurface = Color(0xFFF6F0E4)
+
+internal fun rsvpFocusColor(name: String, colors: ColorScheme): Color {
+    val accent = RsvpAccentColors.resolve(name)
+    val canvas = colors.background
+    val stage = colors.surface
+    val ink = if (stage.luminance() >= 0.18f) Color.Black else Color.White
+    fun hasContrast(color: Color) = color.contrastAgainst(stage) >= 7f && color.contrastAgainst(canvas) >= 7f
+
+    if (hasContrast(accent)) return accent
+    // Find the closest readable tone of the chosen hue against both sides of the stage frame.
+    var lower = 0f
+    var upper = 1f
+    repeat(12) {
+        val fraction = (lower + upper) / 2f
+        if (hasContrast(lerp(accent, ink, fraction))) upper = fraction else lower = fraction
+    }
+    return lerp(accent, ink, upper)
+}
+
+internal fun Color.contrastAgainst(background: Color): Float {
+    val foregroundLuminance = luminance()
+    val backgroundLuminance = background.luminance()
+    return (maxOf(foregroundLuminance, backgroundLuminance) + 0.05f) /
+        (minOf(foregroundLuminance, backgroundLuminance) + 0.05f)
+}

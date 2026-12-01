@@ -14,6 +14,7 @@ import com.speedreader.app.domain.rsvp.RsvpExposureListener
 import com.speedreader.app.domain.rsvp.SpeedReadingEngine
 import com.speedreader.app.domain.statistics.ReadingSessionTracker
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,6 +27,7 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 import com.speedreader.app.presentation.reader.PaginationEngine
 import com.speedreader.app.presentation.reader.ReaderPage
+import com.speedreader.app.presentation.reader.documentErrorMessage
 import com.speedreader.app.presentation.reader.observeReadingTimeCosts
 import com.speedreader.app.domain.model.ParsedDocument
 
@@ -124,6 +126,7 @@ class RsvpViewModel @Inject constructor(
 
         viewModelScope.launch {
             _isLoading.value = true
+            _errorMessage.value = null
             try {
                 val bookEntity = bookDao.getBookByUri(bookUriString)
                 val uri = Uri.parse(bookUriString)
@@ -163,11 +166,13 @@ class RsvpViewModel @Inject constructor(
 
                 engine.setDocument(parsedDoc, startingIndex)
                 
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                e.printStackTrace()
-                // A readable message for the reader; the stack trace only goes to logcat.
-                android.util.Log.e("RsvpViewModel", "Belge yüklenemedi: $bookUriString", e)
-                _errorMessage.value = "Belge açılamadı. Dosya bozuk veya desteklenmeyen bir biçimde olabilir."
+                _errorMessage.value = context.documentErrorMessage(e) ?: run {
+                    android.util.Log.e("RsvpViewModel", "Belge yüklenemedi: $bookUriString", e)
+                    "Belge açılamadı. Dosya bozuk veya desteklenmeyen bir biçimde olabilir."
+                }
             } finally {
                 _isLoading.value = false
             }

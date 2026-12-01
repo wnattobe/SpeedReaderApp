@@ -10,8 +10,10 @@ import android.util.LruCache
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.speedreader.app.data.local.BookDao
+import com.speedreader.app.data.parser.openDocumentInputStream
 import com.speedreader.app.data.repository.SettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -104,8 +106,7 @@ class PdfOriginalPageViewModel @Inject constructor(
                     Log.d("PdfOriginalPage", "Source resolved: scheme=${sourceUri.scheme}, document=${metadata?.first?.substringAfterLast('/')?.take(80)}, mime=${metadata?.second}")
                     val tempFile = File.createTempFile("speedreader-pdf-", ".pdf", context.cacheDir)
                     try {
-                        val input = context.contentResolver.openInputStream(sourceUri)
-                            ?: throw java.io.FileNotFoundException("PDF URI açılamadı: sağlayıcı bir giriş akışı döndürmedi")
+                        val input = context.openDocumentInputStream(sourceUri)
                         input.use { source -> FileOutputStream(tempFile).use(source::copyTo) }
                         if (!tempFile.isFile || tempFile.length() == 0L) {
                             throw java.io.IOException("PDF geçici kopyası dosya değil veya boş")
@@ -135,11 +136,12 @@ class PdfOriginalPageViewModel @Inject constructor(
                         throw e
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e("PdfOriginalPage", "PDF yüklenemedi (URI scheme=${Uri.parse(uriString).scheme})", e)
-                _errorMessage.value = when (e) {
-                    is java.io.FileNotFoundException, is SecurityException -> "PDF dosyasına erişilemiyor. Kitaplığı kullanarak dosyayı yeniden ekleyin."
-                    else -> "PDF açılamadı: ${e.message ?: e.javaClass.simpleName}"
+                _errorMessage.value = context.documentErrorMessage(e) ?: run {
+                    Log.e("PdfOriginalPage", "PDF yüklenemedi (URI scheme=${Uri.parse(uriString).scheme})", e)
+                    "PDF açılamadı: ${e.message ?: e.javaClass.simpleName}"
                 }
             } finally {
                 _isLoading.value = false

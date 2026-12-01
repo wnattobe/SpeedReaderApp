@@ -24,8 +24,7 @@ class EpubParser @Inject constructor() : DocumentParser {
         var globalWordIndex = 0
         var title = "EPUB Document"
 
-        val inputStream = context.contentResolver.openInputStream(uri)
-            ?: throw java.io.IOException("EPUB dosyası açılamadı. Kitabı yeniden seçip deneyin.")
+        val inputStream = context.openDocumentInputStream(uri)
         inputStream.use { stream ->
             val book = EpubReader().readEpub(stream)
             title = book.metadata.firstTitle ?: "EPUB Document"

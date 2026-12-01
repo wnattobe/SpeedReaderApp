@@ -15,6 +15,7 @@ import com.speedreader.app.domain.model.ParsedDocument
 import com.speedreader.app.domain.model.ParsedWord
 import com.speedreader.app.domain.statistics.ReadingSessionTracker
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -67,6 +68,7 @@ class NormalReaderViewModel @Inject constructor(
 
         viewModelScope.launch {
             _isLoading.value = true
+            _errorMessage.value = null
             try {
                 val bookEntity = bookDao.getBookByUri(bookUriString)
                 val uri = Uri.parse(bookUriString)
@@ -124,10 +126,13 @@ class NormalReaderViewModel @Inject constructor(
                 if (bookEntity != null) {
                     _savedGlobalIndex.value = bookEntity.lastReadPosition
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                // The reader gets a readable message; the technical detail stays in logcat.
-                android.util.Log.e("NormalReaderViewModel", "Belge yüklenemedi: $bookUriString", e)
-                _errorMessage.value = "Belge açılamadı. Dosya bozuk veya desteklenmeyen bir biçimde olabilir."
+                _errorMessage.value = context.documentErrorMessage(e) ?: run {
+                    android.util.Log.e("NormalReaderViewModel", "Belge yüklenemedi: $bookUriString", e)
+                    "Belge açılamadı. Dosya bozuk veya desteklenmeyen bir biçimde olabilir."
+                }
             } finally {
                 _isLoading.value = false
             }

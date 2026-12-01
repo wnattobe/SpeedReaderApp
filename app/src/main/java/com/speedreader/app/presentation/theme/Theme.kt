@@ -3,7 +3,10 @@ package com.speedreader.app.presentation.theme
 import android.app.Activity
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -13,7 +16,31 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+
+internal object AppSpacing {
+    val xs = 4.dp
+    val sm = 8.dp
+    val md = 12.dp
+    val lg = 16.dp
+    val xl = 24.dp
+    val xxl = 32.dp
+    val touchTarget = 48.dp
+}
+
+internal object AppElevation {
+    val card = 1.dp
+    val dock = 2.dp
+}
+
+private val AppShapes = Shapes(
+    extraSmall = RoundedCornerShape(4.dp),
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(12.dp),
+    large = RoundedCornerShape(16.dp),
+    extraLarge = RoundedCornerShape(24.dp)
+)
 
 enum class AppTheme(val displayName: String) {
     SYSTEM("Sistem"),
@@ -50,6 +77,10 @@ private val LightColorScheme = lightColorScheme(
     onBackground = LightOnBackground,
     surface = LightSurface,
     onSurface = LightOnSurface,
+    surfaceContainerLowest = LightBackground,
+    surfaceContainerLow = LightSurfaceContainerLow,
+    surfaceContainer = LightSurfaceContainer,
+    surfaceContainerHigh = LightSurfaceContainerHigh,
     surfaceVariant = LightSurfaceContainerHigh,
     onSurfaceVariant = LightOnSurfaceVariant,
     outline = LightOutline,
@@ -80,6 +111,10 @@ private val DarkColorScheme = darkColorScheme(
     onBackground = DarkOnBackground,
     surface = DarkSurface,
     onSurface = DarkOnSurface,
+    surfaceContainerLowest = DarkBackground,
+    surfaceContainerLow = DarkSurfaceContainerLow,
+    surfaceContainer = DarkSurfaceContainer,
+    surfaceContainerHigh = DarkSurfaceContainerHigh,
     surfaceVariant = DarkSurfaceContainerHigh,
     onSurfaceVariant = DarkOnSurfaceVariant,
     outline = DarkOutline,
@@ -110,6 +145,10 @@ private val SepiaColorScheme = lightColorScheme(
     onBackground = SepiaOnBackground,
     surface = SepiaSurface,
     onSurface = SepiaOnSurface,
+    surfaceContainerLowest = SepiaBackground,
+    surfaceContainerLow = SepiaSurfaceContainerLow,
+    surfaceContainer = SepiaSurfaceContainer,
+    surfaceContainerHigh = SepiaSurfaceContainerHigh,
     surfaceVariant = SepiaSurfaceContainerHigh,
     onSurfaceVariant = SepiaOnSurfaceVariant,
     outline = SepiaOutline,
@@ -140,6 +179,10 @@ private val BookColorScheme = lightColorScheme(
     onBackground = BookOnBackground,
     surface = BookSurface,
     onSurface = BookOnSurface,
+    surfaceContainerLowest = BookBackground,
+    surfaceContainerLow = BookSurfaceContainerLow,
+    surfaceContainer = BookSurfaceContainer,
+    surfaceContainerHigh = BookSurfaceContainerHigh,
     surfaceVariant = BookSurfaceContainerHigh,
     onSurfaceVariant = BookOnSurfaceVariant,
     outline = BookOutline,
@@ -170,6 +213,10 @@ private val NightBlueColorScheme = darkColorScheme(
     onBackground = NightBlueOnBackground,
     surface = NightBlueSurface,
     onSurface = NightBlueOnSurface,
+    surfaceContainerLowest = NightBlueBackground,
+    surfaceContainerLow = NightBlueSurfaceContainerLow,
+    surfaceContainer = NightBlueSurfaceContainer,
+    surfaceContainerHigh = NightBlueSurfaceContainerHigh,
     surfaceVariant = NightBlueSurfaceContainerHigh,
     onSurfaceVariant = NightBlueOnSurfaceVariant,
     outline = NightBlueOutline,
@@ -200,6 +247,10 @@ private val OledColorScheme = darkColorScheme(
     onBackground = OledOnBackground,
     surface = OledSurface,
     onSurface = OledOnSurface,
+    surfaceContainerLowest = OledBackground,
+    surfaceContainerLow = OledSurfaceContainerLow,
+    surfaceContainer = OledSurfaceContainer,
+    surfaceContainerHigh = OledSurfaceContainerHigh,
     surfaceVariant = OledSurfaceContainerHigh,
     onSurfaceVariant = OledOnSurfaceVariant,
     outline = OledOutline,
@@ -230,6 +281,10 @@ private val ForestColorScheme = darkColorScheme(
     onBackground = ForestOnBackground,
     surface = ForestSurface,
     onSurface = ForestOnSurface,
+    surfaceContainerLowest = ForestBackground,
+    surfaceContainerLow = ForestSurfaceContainerLow,
+    surfaceContainer = ForestSurfaceContainer,
+    surfaceContainerHigh = ForestSurfaceContainerHigh,
     surfaceVariant = ForestSurfaceContainerHigh,
     onSurfaceVariant = ForestOnSurfaceVariant,
     outline = ForestOutline,
@@ -260,6 +315,10 @@ private val WarmCreamColorScheme = lightColorScheme(
     onBackground = WarmCreamOnBackground,
     surface = WarmCreamSurface,
     onSurface = WarmCreamOnSurface,
+    surfaceContainerLowest = WarmCreamBackground,
+    surfaceContainerLow = WarmCreamSurfaceContainerLow,
+    surfaceContainer = WarmCreamSurfaceContainer,
+    surfaceContainerHigh = WarmCreamSurfaceContainerHigh,
     surfaceVariant = WarmCreamSurfaceContainerHigh,
     onSurfaceVariant = WarmCreamOnSurfaceVariant,
     outline = WarmCreamOutline,
@@ -273,22 +332,9 @@ private val WarmCreamColorScheme = lightColorScheme(
     surfaceTint = WarmCreamPrimary
 )
 
-@Composable
-fun SpeedReaderTheme(
-    theme: AppTheme = AppTheme.SYSTEM,
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
-    content: @Composable () -> Unit
-) {
-    val colorScheme = when (theme) {
-        AppTheme.SYSTEM -> {
-            if (dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val context = LocalContext.current
-                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-            } else {
-                if (darkTheme) DarkColorScheme else LightColorScheme
-            }
-        }
+internal fun appColorScheme(theme: AppTheme, darkTheme: Boolean = false): ColorScheme =
+    when (theme) {
+        AppTheme.SYSTEM -> if (darkTheme) DarkColorScheme else LightColorScheme
         AppTheme.LIGHT -> LightColorScheme
         AppTheme.DARK -> DarkColorScheme
         AppTheme.SEPIA -> SepiaColorScheme
@@ -298,7 +344,20 @@ fun SpeedReaderTheme(
         AppTheme.FOREST -> ForestColorScheme
         AppTheme.WARM_CREAM -> WarmCreamColorScheme
     }
-    
+
+@Composable
+fun SpeedReaderTheme(
+    theme: AppTheme = AppTheme.SYSTEM,
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    dynamicColor: Boolean = true,
+    content: @Composable () -> Unit
+) {
+    val colorScheme = if (theme == AppTheme.SYSTEM && dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val context = LocalContext.current
+        if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    } else {
+        appColorScheme(theme, darkTheme)
+    }
     // Check if the current color scheme is considered light or dark
     val isLight = when (theme) {
         AppTheme.LIGHT, AppTheme.SEPIA, AppTheme.BOOK, AppTheme.WARM_CREAM -> true
@@ -320,6 +379,7 @@ fun SpeedReaderTheme(
     MaterialTheme(
         colorScheme = colorScheme,
         typography = Typography,
+        shapes = AppShapes,
         content = content
     )
 }

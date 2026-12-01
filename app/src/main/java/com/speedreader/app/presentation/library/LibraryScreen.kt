@@ -3,34 +3,38 @@ package com.speedreader.app.presentation.library
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.*
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
+import com.speedreader.app.R
 import com.speedreader.app.domain.model.Book
 import com.speedreader.app.presentation.components.*
 import com.speedreader.app.presentation.navigation.Screen
+import com.speedreader.app.presentation.theme.AppSpacing
 import kotlinx.coroutines.launch
 
 enum class BookSortOrder(val title: String) {
-    RECENT("Son Okunan"),
+    RECENT("Okunanlar önce"),
     TITLE_ASC("Başlık (A-Z)"),
     PROGRESS("İlerleme (%)")
 }
@@ -45,15 +49,18 @@ fun LibraryScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val allBooks by viewModel.books.collectAsState()
+    val previews by viewModel.bookPreviews.collectAsState()
+    val isRefreshing by viewModel.isRefreshing.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val layoutMode by viewModel.settingsRepository.libraryLayoutFlow.collectAsState(initial = "Grid")
+    val recentOnly = filterMode == "Recent"
 
     var selectedFormatFilter by remember { mutableStateOf("Tümü") }
     var selectedSortOrder by remember { mutableStateOf(BookSortOrder.RECENT) }
     var showSortMenu by remember { mutableStateOf(false) }
 
     var isSearchActive by remember { mutableStateOf(false) }
-    var showResetDialog by remember { mutableStateOf<Book?>(null) }
+    var bookActions by remember { mutableStateOf<Book?>(null) }
     var showAddMenuSheet by remember { mutableStateOf(false) }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
@@ -68,11 +75,9 @@ fun LibraryScreen(
         uri?.let { viewModel.addDirectory(context, it) }
     }
 
-    // Reset Progress / Remove from Recent Dialog
-    if (showResetDialog != null) {
-        val targetBook = showResetDialog!!
+    bookActions?.let { targetBook ->
         AlertDialog(
-            onDismissRequest = { showResetDialog = null },
+            onDismissRequest = { bookActions = null },
             icon = {
                 Icon(
                     imageVector = Icons.Filled.History,
@@ -82,22 +87,30 @@ fun LibraryScreen(
             },
             title = {
                 Text(
-                    text = if (filterMode == "Recent") "Okuma Geçmişini Sıfırla" else "Kitap İşlemi",
+                    text = "Kitap işlemleri",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
-                Text(
-                    text = "'${targetBook.title}' adlı kitabın okuma ilerlemesi sıfırlanacaktır. Kitap kütüphanenizde kalmaya devam eder.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
+                Column {
+                    Text(
+                        text = "'${targetBook.title}' için okuma ilerlemesini sıfırlayabilir veya kaydı kitaplıktan kaldırabilirsiniz. Kaynak dosya silinmez.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    TextButton(onClick = {
+                        viewModel.deleteBook(targetBook.uriString)
+                        bookActions = null
+                    }) {
+                        Text(stringResource(R.string.library_remove_book))
+                    }
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
                         viewModel.resetProgress(targetBook)
-                        showResetDialog = null
+                        bookActions = null
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primary
@@ -107,7 +120,7 @@ fun LibraryScreen(
                 }
             },
             dismissButton = {
-                OutlinedButton(onClick = { showResetDialog = null }) {
+                OutlinedButton(onClick = { bookActions = null }) {
                     Text("Vazgeç")
                 }
             }
@@ -118,45 +131,44 @@ fun LibraryScreen(
     if (showAddMenuSheet) {
         ModalBottomSheet(
             onDismissRequest = { showAddMenuSheet = false },
-            containerColor = MaterialTheme.colorScheme.surface
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp)
-                    .padding(bottom = 32.dp, top = 8.dp)
+                    .padding(horizontal = AppSpacing.xl)
+                    .padding(bottom = AppSpacing.xxl, top = AppSpacing.sm)
             ) {
                 Text(
                     text = "Kütüphaneye Belge Ekle",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(AppSpacing.xs))
                 Text(
                     text = "Cihazınızdaki PDF veya EPUB kitaplarını ekleyin",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(AppSpacing.lg))
 
                 Card(
                     onClick = {
                         showAddMenuSheet = false
                         filePickerLauncher.launch(arrayOf("application/pdf", "application/epub+zip"))
                     },
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.padding(16.dp),
+                        modifier = Modifier.padding(AppSpacing.lg),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = MaterialTheme.shapes.medium,
                             color = MaterialTheme.colorScheme.primaryContainer,
-                            modifier = Modifier.size(44.dp)
+                            modifier = Modifier.size(AppSpacing.touchTarget)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
@@ -166,7 +178,7 @@ fun LibraryScreen(
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.width(16.dp))
+                        Spacer(modifier = Modifier.width(AppSpacing.lg))
                         Column {
                             Text(
                                 text = "Dosya Seç",
@@ -182,25 +194,25 @@ fun LibraryScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(AppSpacing.md))
 
                 Card(
                     onClick = {
                         showAddMenuSheet = false
                         folderPickerLauncher.launch(null)
                     },
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.padding(16.dp),
+                        modifier = Modifier.padding(AppSpacing.lg),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = MaterialTheme.shapes.medium,
                             color = MaterialTheme.colorScheme.secondaryContainer,
-                            modifier = Modifier.size(44.dp)
+                            modifier = Modifier.size(AppSpacing.touchTarget)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
@@ -210,7 +222,7 @@ fun LibraryScreen(
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.width(16.dp))
+                        Spacer(modifier = Modifier.width(AppSpacing.lg))
                         Column {
                             Text(
                                 text = "Klasör Tara",
@@ -230,6 +242,7 @@ fun LibraryScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
                 title = {
@@ -237,13 +250,14 @@ fun LibraryScreen(
                         ModernSearchBar(
                             query = searchQuery,
                             onQueryChange = { viewModel.updateSearchQuery(it) },
-                            placeholder = if (filterMode == "Recent") "Okunanlarda ara..." else "Kütüphanede ara..."
+                            placeholder = if (recentOnly) "Okunanlarda ara..." else "Kütüphanede ara..."
                         )
                     } else {
                         Text(
-                            text = if (filterMode == "Recent") "Okunan Kitaplar" else "Kütüphane",
+                            text = if (recentOnly) "Okunan kitaplar" else "Kütüphane",
                             style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.Bold
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 },
@@ -260,11 +274,24 @@ fun LibraryScreen(
                             Icon(Icons.Filled.Search, contentDescription = "Ara")
                         }
                     }
+                    if (!isSearchActive && !recentOnly) {
+                        IconButton(onClick = viewModel::refreshLibrary, enabled = !isRefreshing) {
+                            if (isRefreshing) {
+                                val label = stringResource(R.string.library_refreshing)
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp).semantics { contentDescription = label },
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.library_refresh))
+                            }
+                        }
+                    }
 
                     // Sort menu
                     Box {
                         IconButton(onClick = { showSortMenu = true }) {
-                            Icon(Icons.Filled.Sort, contentDescription = "Sırala")
+                            Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sırala")
                         }
                         DropdownMenu(
                             expanded = showSortMenu,
@@ -296,7 +323,7 @@ fun LibraryScreen(
                     }) {
                         val icon = when (layoutMode) {
                             "Grid" -> Icons.Filled.GridView
-                            "List" -> Icons.Filled.ViewList
+                            "List" -> Icons.AutoMirrored.Filled.ViewList
                             else -> Icons.Filled.ViewModule
                         }
                         Icon(icon, contentDescription = "Görünümü Değiştir")
@@ -309,168 +336,104 @@ fun LibraryScreen(
             )
         },
         floatingActionButton = {
-            if (filterMode != "Recent") {
+            if (!recentOnly && allBooks.isNotEmpty()) {
                 ExtendedFloatingActionButton(
                     onClick = { showAddMenuSheet = true },
                     icon = { Icon(Icons.Filled.Add, contentDescription = null) },
                     text = { Text("Kitap Ekle", fontWeight = FontWeight.Bold) },
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
-                    shape = RoundedCornerShape(16.dp)
+                    shape = MaterialTheme.shapes.large
                 )
             }
         }
     ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .background(MaterialTheme.colorScheme.background)
-        ) {
-            // Apply filtering and sorting
-            val filteredByMode = if (filterMode == "Recent") {
-                allBooks.filter { it.progressPercent > 0 }
-            } else {
-                allBooks
-            }
-
-            val filteredByFormat = filteredByMode.filter { book ->
-                when (selectedFormatFilter) {
-                    "PDF" -> book.format.equals("PDF", ignoreCase = true)
-                    "EPUB" -> book.format.equals("EPUB", ignoreCase = true)
-                    "Okunanlar" -> book.progressPercent > 0
+        val shelfBooks = if (recentOnly) allBooks.filter { it.hasSavedPosition } else allBooks
+        val filteredBooks = shelfBooks.filter { book ->
+            book.title.contains(searchQuery, ignoreCase = true) &&
+                (recentOnly || isSearchActive || when (selectedFormatFilter) {
+                    "PDF", "EPUB" -> book.format.equals(selectedFormatFilter, ignoreCase = true)
+                    "Okunanlar" -> book.hasSavedPosition
                     else -> true
-                }
+                })
+        }
+        val sortedBooks = when (selectedSortOrder) {
+            BookSortOrder.RECENT -> filteredBooks.sortedWith(
+                compareByDescending<Book> { it.hasSavedPosition }.thenByDescending { it.progressPercent }
+            )
+            BookSortOrder.TITLE_ASC -> filteredBooks.sortedBy { it.title.lowercase() }
+            BookSortOrder.PROGRESS -> filteredBooks.sortedByDescending { it.progressPercent }
+        }
+
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (!recentOnly && !isSearchActive && allBooks.isNotEmpty()) {
+                FilterChipRow(
+                    categories = listOf("Tümü", "EPUB", "PDF", "Okunanlar"),
+                    selectedCategory = selectedFormatFilter,
+                    onCategorySelected = { selectedFormatFilter = it }
+                )
             }
 
-            val sortedBooks = when (selectedSortOrder) {
-                BookSortOrder.RECENT -> filteredByFormat.sortedByDescending { it.progressPercent }
-                BookSortOrder.TITLE_ASC -> filteredByFormat.sortedBy { it.title.lowercase() }
-                BookSortOrder.PROGRESS -> filteredByFormat.sortedByDescending { it.progressPercent }
-            }
-
-            if (allBooks.isEmpty()) {
-                EmptyStateView(
-                    icon = Icons.Filled.MenuBook,
-                    title = "Kütüphaneniz Henüz Boş",
-                    message = "Hızlı okuma deneyimine başlamak için cihazınızdaki PDF veya EPUB kitaplarını ekleyin.",
+            when {
+                recentOnly && shelfBooks.isEmpty() -> EmptyStateView(
+                    icon = Icons.Filled.History,
+                    title = "Okunan kitap bulunmuyor",
+                    message = "Kütüphaneden bir kitap seçerek okumaya başlayabilirsiniz."
+                )
+                allBooks.isEmpty() -> EmptyStateView(
+                    icon = Icons.AutoMirrored.Filled.MenuBook,
+                    title = "Kütüphaneniz boş",
+                    message = "Okumaya başlamak için cihazınızdan bir PDF veya EPUB ekleyin.",
                     actionLabel = "Kitap Ekle",
                     onActionClick = { showAddMenuSheet = true }
                 )
-            } else if (sortedBooks.isEmpty()) {
-                if (filterMode == "Recent") {
-                    EmptyStateView(
-                        icon = Icons.Filled.History,
-                        title = "Okunan Kitap Bulunmuyor",
-                        message = "Henüz bir kitaba başlamadınız. Kütüphanenizden bir kitap seçerek okumaya başlayabilirsiniz."
-                    )
-                } else {
-                    EmptyStateView(
-                        icon = Icons.Filled.SearchOff,
-                        title = "Kitap Bulunamadı",
-                        message = if (searchQuery.isNotEmpty()) "'$searchQuery' ile eşleşen kitap bulunamadı." else "Seçili filtreye uygun kitap yok."
-                    )
-                }
-            } else {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    // Filter Chips (Only in All mode)
-                    if (filterMode != "Recent" && !isSearchActive) {
-                        FilterChipRow(
-                            categories = listOf("Tümü", "EPUB", "PDF", "Okunanlar"),
-                            selectedCategory = selectedFormatFilter,
-                            onCategorySelected = { selectedFormatFilter = it }
-                        )
+                sortedBooks.isEmpty() -> EmptyStateView(
+                    icon = Icons.Filled.SearchOff,
+                    title = "Kitap bulunamadı",
+                    message = if (searchQuery.isNotEmpty()) "Aramanızla eşleşen kitap yok." else "Seçili filtreye uygun kitap yok."
+                )
+                else -> {
+                    val resumeBook = if (recentOnly && !isSearchActive) {
+                        shelfBooks.filter { it.progressPercent < 100 }.maxByOrNull { it.progressPercent }
+                    } else null
+                    val columns = when (layoutMode) {
+                        "List" -> GridCells.Fixed(1)
+                        "Large" -> GridCells.Adaptive(minSize = 160.dp)
+                        else -> GridCells.Adaptive(minSize = 135.dp)
                     }
-
-                    // In Recent Mode: Highlight the top active book with HeroCard
-                    val mostRecentBook = if (filterMode == "Recent" && sortedBooks.isNotEmpty()) sortedBooks.first() else null
-                    val remainingBooks = if (filterMode == "Recent" && mostRecentBook != null) sortedBooks.drop(1) else sortedBooks
-
-                    when (layoutMode) {
-                        "Grid" -> {
-                            LazyVerticalGrid(
-                                columns = GridCells.Adaptive(minSize = 135.dp),
-                                contentPadding = PaddingValues(16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(16.dp),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                if (mostRecentBook != null && filterMode == "Recent") {
-                                    item(span = { GridItemSpan(maxLineSpan) }) {
-                                        RecentHeroCard(
-                                            book = mostRecentBook,
-                                            coverPath = viewModel.getCoverPath(mostRecentBook),
-                                            onContinueReading = { openBook(navController, mostRecentBook) },
-                                            modifier = Modifier.padding(bottom = 8.dp)
-                                        )
-                                    }
-                                }
-
-                                items(remainingBooks, key = { it.uriString }) { book ->
-                                    BookGridCard(
-                                        book = book,
-                                        coverPath = viewModel.getCoverPath(book),
-                                        onClick = { openBook(navController, book) },
-                                        onLongClick = { showResetDialog = book }
-                                    )
+                    LazyVerticalGrid(
+                        columns = columns,
+                        contentPadding = PaddingValues(
+                            start = AppSpacing.lg,
+                            end = AppSpacing.lg,
+                            top = AppSpacing.sm,
+                            bottom = if (recentOnly) AppSpacing.lg else 88.dp
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(AppSpacing.md),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (resumeBook != null) {
+                            item(key = "resume", span = { GridItemSpan(maxLineSpan) }) {
+                                LaunchedEffect(resumeBook.uriString) { viewModel.loadPreview(resumeBook) }
+                                val preview = previews[resumeBook.uriString]
+                                RecentHeroCard(resumeBook, preview?.coverPath, preview?.author) {
+                                    openBook(navController, resumeBook)
                                 }
                             }
                         }
-                        "List" -> {
-                            LazyColumn(
-                                contentPadding = PaddingValues(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                if (mostRecentBook != null && filterMode == "Recent") {
-                                    item {
-                                        RecentHeroCard(
-                                            book = mostRecentBook,
-                                            coverPath = viewModel.getCoverPath(mostRecentBook),
-                                            onContinueReading = { openBook(navController, mostRecentBook) },
-                                            modifier = Modifier.padding(bottom = 8.dp)
-                                        )
-                                    }
-                                }
-
-                                items(remainingBooks, key = { it.uriString }) { book ->
-                                    BookListCard(
-                                        book = book,
-                                        coverPath = viewModel.getCoverPath(book),
-                                        onClick = { openBook(navController, book) },
-                                        onLongClick = { showResetDialog = book }
-                                    )
-                                }
-                            }
-                        }
-                        "Large" -> {
-                            LazyVerticalGrid(
-                                columns = GridCells.Adaptive(minSize = 160.dp),
-                                contentPadding = PaddingValues(16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(20.dp),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                if (mostRecentBook != null && filterMode == "Recent") {
-                                    item(span = { GridItemSpan(maxLineSpan) }) {
-                                        RecentHeroCard(
-                                            book = mostRecentBook,
-                                            coverPath = viewModel.getCoverPath(mostRecentBook),
-                                            onContinueReading = { openBook(navController, mostRecentBook) },
-                                            modifier = Modifier.padding(bottom = 8.dp)
-                                        )
-                                    }
-                                }
-
-                                items(remainingBooks, key = { it.uriString }) { book ->
-                                    BookLargeCard(
-                                        book = book,
-                                        coverPath = viewModel.getCoverPath(book),
-                                        onClick = { openBook(navController, book) },
-                                        onLongClick = { showResetDialog = book }
-                                    )
-                                }
-                            }
+                        items(sortedBooks.filterNot { it.uriString == resumeBook?.uriString }, key = { it.uriString }) { book ->
+                            LaunchedEffect(book.uriString) { viewModel.loadPreview(book) }
+                            val preview = previews[book.uriString]
+                            BookShelfCard(
+                                book = book,
+                                coverPath = preview?.coverPath,
+                                author = preview?.author,
+                                list = layoutMode == "List",
+                                large = layoutMode == "Large",
+                                onClick = { openBook(navController, book) },
+                                onLongClick = { bookActions = book }
+                            )
                         }
                     }
                 }

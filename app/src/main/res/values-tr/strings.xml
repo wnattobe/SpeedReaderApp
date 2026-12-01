@@ -1,0 +1,8 @@
+<resources>
+    <string name="document_missing">Dosya silinmiş veya bulunamıyor.</string>
+    <string name="document_permission_denied">Dosyaya erişim izni kayboldu. Dosya taşınmış veya silinmiş olabilir. Dosyayı bulabiliyorsanız kütüphaneden yeniden seçin.</string>
+    <string name="document_unavailable">Dosyaya şu anda erişilemiyor. Depolama konumunu kontrol edip tekrar deneyin.</string>
+    <string name="library_refresh">Kütüphaneyi yenile</string>
+    <string name="library_refreshing">Kütüphane dosyaları kontrol ediliyor</string>
+    <string name="library_remove_book">Kitaplıktan kaldır</string>
+</resources>

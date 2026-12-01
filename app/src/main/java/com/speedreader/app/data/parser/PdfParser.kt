@@ -35,13 +35,13 @@ class PdfParser @Inject constructor(
         var totalPdfPages = 0
 
         val isOcrEnabled = settingsRepository.enablePdfOcrFallbackFlow.first()
-        val fingerprint = getFileFingerprint(context, uri)
 
         // Page text is extracted first so that split-word repair can use the whole document as
         // evidence (see PdfTextReflow); paragraphs are built in the second pass.
         val pageTexts = mutableListOf<String>()
 
-        context.contentResolver.openInputStream(uri)?.use { inputStream ->
+        context.openDocumentInputStream(uri).use { inputStream ->
+            val fingerprint = getFileFingerprint(context, uri)
             val document = PDDocument.load(inputStream)
             try {
                 totalPdfPages = document.numberOfPages
